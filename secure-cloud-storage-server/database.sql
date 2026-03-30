@@ -74,3 +74,19 @@ CREATE TABLE ctstar_table (
 );
 alter table files add column infoblocknumber integer default 0 not null;
 alter table files add column verifyblocknumber integer default 0 not null;
+
+-- Plaintext tag labels for each file (owner-visible metadata, replaces client-side SQLite tag_table)
+CREATE TABLE IF NOT EXISTS file_tags (
+    fileid TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (fileid, tag),
+    FOREIGN KEY (fileid) REFERENCES files(id) ON DELETE CASCADE
+);
+
+-- ABSE attribute indices for each file (replaces client-side SQLite attr_table)
+CREATE TABLE IF NOT EXISTS file_attrs (
+    fileid TEXT NOT NULL,
+    attrid INTEGER NOT NULL,
+    PRIMARY KEY (fileid, attrid),
+    FOREIGN KEY (fileid) REFERENCES files(id) ON DELETE CASCADE
+);

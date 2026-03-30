@@ -3,6 +3,7 @@
  * Including upload request, download request, description and index update, deleting file, adding and deleting folder.
  */
 import {
+  logger,
   logInvalidSchemaWarning,
   logSocketError,
   logSocketInfo,
@@ -19,7 +20,12 @@ import {
   getAllFoldersByUserId,
   getFileInfoOfOwnerId,
   updateFileDescPermInDatabase,
-  getPublicFilesNotOwnedByFileId
+  getPublicFilesNotOwnedByFileId,
+  addDownloadLog,
+  setFileTags,
+  setFileAttrs,
+  getTagsForFileIds,
+  getAttrsForFileIds
 } from './StorageDatabase.js'
 import { unlink } from 'node:fs/promises'
 import {
@@ -32,11 +38,14 @@ import {
   NotLoggedInErrorMsg
 } from './Utils.js'
 import ConfigManager from './ConfigManager.js'
+import { randomUUID } from 'node:crypto'
+import crypto from 'node:crypto'
 import {
   AddFolderRequestSchema,
   DeleteFileRequestSchema,
   DeleteFolderRequestSchema,
   DownloadFileRequestSchema,
+  DownloadWithWatermarkRequestSchema,
   GetFileListRequestSchema,
   MoveFileRequestSchema,
   SearchFileRequestSchema,
@@ -214,8 +223,17 @@ const getFileListBinder = (socket) => {
 
       const files = await getAllFilesByParentFolderIdUserId(parentFolderId, socket.userId)
       const folders = await getAllFoldersByParentFolderIdUserId(parentFolderId, socket.userId)
+
+      // Attach tags and attrIds from PostgreSQL (batch query, no N+1)
+      const fileIds = files.map((f) => f.id)
+      const tagsMap = await getTagsForFileIds(fileIds)
+      const attrsMap = await getAttrsForFileIds(fileIds)
+      files.forEach((f) => {
+        f.tags = tagsMap[f.id] ?? []
+        f.attrIds = attrsMap[f.id] ?? []
+      })
+
       logSocketInfo(socket, 'Responding file list to client.', request)
-      // console.log({ files, folders })
       cb({ files: JSON.stringify(files), folders: JSON.stringify(folders) })
     } catch (error) {
       logSocketError(socket, error, request)
@@ -502,8 +520,16 @@ const updateFileBinder = (socket) => {
         cb({ errorMsg: InvalidArgumentErrorMsg })
         return
       }
-      const { fileId, description, permission, CTw } = result.data
+      const { fileId, description, permission, CTw, tags, attrIds } = result.data
+
+      logger.debug(
+        `[update-file-desc-perm] received: fileId=${fileId}, permission=${permission}, description.length=${description?.length}, hasCTw=${!!CTw}, tags=${JSON.stringify(tags)}, attrIds=${JSON.stringify(attrIds)}`
+      )
+
       if (CTw && CTw.ct.length != (await ABSEManeger.getPP()).h_i.length) {
+        logger.warn(
+          `[update-file-desc-perm] CTw length mismatch for fileId=${fileId}: CTw.ct.length=${CTw.ct.length}`
+        )
         cb({ errorMsg: InvalidArgumentErrorMsg })
         return
       }
@@ -525,12 +551,100 @@ const updateFileBinder = (socket) => {
         desc = description.substring(0, ConfigManager.databaseLengthLimit)
       }
       await updateFileDescPermInDatabase(fileId, desc, permission)
-      // Insert file encrypted index
+      // Insert ABSE encrypted index
       if (CTw) await ABSEManeger.insertFileIndex(CTw, fileId)
-      logSocketInfo(socket, 'Description, permission and index updated for file.', request)
+      // Store plaintext tags and attrIds in PostgreSQL (migrated from client SQLite)
+      await setFileTags(fileId, tags)
+      await setFileAttrs(fileId, attrIds)
+
+      logSocketInfo(socket, 'Description, permission, index, tags and attrs updated for file.', request)
+      logger.debug(
+        `[update-file-desc-perm] success: fileId=${fileId}, permission=${permission}, tags=${JSON.stringify(tags)}`
+      )
       cb({})
     } catch (error) {
       logSocketError(socket, error)
+      cb({ errorMsg: InternalServerErrorMsg })
+    }
+  })
+}
+
+// ─── Download with watermark (logging + auth metadata) ───────────────────────
+const downloadWithWatermarkBinder = (socket) => {
+  /**
+   * Client requests a watermark download.
+   * Server: validates, logs to download_logs, returns authenticated watermark metadata.
+   * Actual watermarking is done client-side (E2E encryption means server has no plain file).
+   */
+  socket.on('download-file-with-watermark', async (request, cb) => {
+    try {
+      const actionStr = 'Client requests watermark download'
+      logSocketInfo(socket, actionStr + '.', { fileId: request.fileId, mode: request.mode })
+
+      const result = DownloadWithWatermarkRequestSchema.safeParse(request)
+      if (!result.success) {
+        logInvalidSchemaWarning(socket, actionStr, result.error.issues, request)
+        cb({ errorMsg: InvalidArgumentErrorMsg })
+        return
+      }
+      const { fileId, mode, watermark } = result.data
+
+      if (!checkLoggedIn(socket)) {
+        logSocketWarning(socket, actionStr + ' but not logged in.', request)
+        cb({ errorMsg: NotLoggedInErrorMsg })
+        return
+      }
+
+      // Check file exists and is accessible by this user
+      const fileInfo = await getFileInfo(fileId)
+      if (!fileInfo) {
+        logSocketWarning(socket, actionStr + ' but file not found.', request)
+        cb({ errorMsg: FileNotFoundErrorMsg })
+        return
+      }
+      if (fileInfo.ownerId !== socket.userId) {
+        logSocketWarning(socket, actionStr + ' but file not owned by user.', request)
+        cb({ errorMsg: FileNotFoundErrorMsg })
+        return
+      }
+
+      // Build authenticated watermark payload hash (server-side, tamper-proof)
+      const ts = new Date().toISOString()
+      const payloadStr = `userId=${socket.userId}|fileId=${fileId}|ts=${ts}|note=${watermark?.customNote ?? ''}`
+      const watermarkPayloadHash = crypto
+        .createHash('sha256')
+        .update(payloadStr)
+        .digest('hex')
+
+      // Log download event
+      try {
+        await addDownloadLog({
+          id: randomUUID(),
+          fileId,
+          downloaderUserId: socket.userId,
+          ownerId: fileInfo.ownerId,
+          mode,
+          watermarkVisible: watermark?.visible ?? false,
+          watermarkInvisible: watermark?.invisible ?? false,
+          watermarkPayloadHash
+        })
+        logSocketInfo(socket, 'Download logged.', { fileId, mode })
+      } catch (logErr) {
+        logger.error('Failed to write download_log:', logErr)
+        // Non-fatal: continue anyway
+      }
+
+      // Return authenticated metadata the client will embed in the watermark text
+      cb({
+        watermarkMeta: {
+          userId: socket.userId,
+          fileId,
+          ts,
+          payloadHash: watermarkPayloadHash
+        }
+      })
+    } catch (error) {
+      logSocketError(socket, error, request)
       cb({ errorMsg: InternalServerErrorMsg })
     }
   })
@@ -545,6 +659,7 @@ const allFileBinder = (socket) => {
   moveFileBinder(socket)
   getPublicFilesBinder(socket)
   updateFileBinder(socket)
+  downloadWithWatermarkBinder(socket)
 }
 
 export { allFileBinder }

@@ -812,5 +812,150 @@ export const deleteCtStar = async (fileId) => {
 //   process.exit(0)
 // })
 
+// ──────────────────────────────────────────────────────
+// File tags & attrs  (migrated from client-side SQLite)
+// ──────────────────────────────────────────────────────
+
+// Auto-create tables on startup so existing deployments need no manual migration
+pool
+  .query(
+    `CREATE TABLE IF NOT EXISTS file_tags (
+      fileid TEXT NOT NULL,
+      tag    TEXT NOT NULL,
+      PRIMARY KEY (fileid, tag),
+      FOREIGN KEY (fileid) REFERENCES files(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS file_attrs (
+      fileid TEXT    NOT NULL,
+      attrid INTEGER NOT NULL,
+      PRIMARY KEY (fileid, attrid),
+      FOREIGN KEY (fileid) REFERENCES files(id) ON DELETE CASCADE
+    );`
+  )
+  .catch((err) => logger.error('file_tags/file_attrs table init error:', err))
+
+/**
+ * Replace all tags for a file.
+ * @param {string} fileId
+ * @param {string[]} tags
+ */
+export const setFileTags = async (fileId, tags) => {
+  await pool.query('DELETE FROM file_tags WHERE fileid = $1', [fileId])
+  for (const tag of tags) {
+    await pool.query('INSERT INTO file_tags (fileid, tag) VALUES ($1, $2) ON CONFLICT DO NOTHING', [
+      fileId,
+      tag
+    ])
+  }
+}
+
+/**
+ * Fetch tags for multiple file IDs in one query.
+ * @param {string[]} fileIds
+ * @returns {Promise<Record<string, string[]>>}  map of fileId → tag[]
+ */
+export const getTagsForFileIds = async (fileIds) => {
+  if (!fileIds.length) return {}
+  const result = await pool.query(
+    'SELECT fileid, tag FROM file_tags WHERE fileid = ANY($1::text[])',
+    [fileIds]
+  )
+  const map = {}
+  for (const row of result.rows) {
+    if (!map[row.fileid]) map[row.fileid] = []
+    map[row.fileid].push(row.tag)
+  }
+  return map
+}
+
+/**
+ * Replace all attribute IDs for a file.
+ * @param {string} fileId
+ * @param {number[]} attrIds
+ */
+export const setFileAttrs = async (fileId, attrIds) => {
+  await pool.query('DELETE FROM file_attrs WHERE fileid = $1', [fileId])
+  for (const attrId of attrIds) {
+    await pool.query(
+      'INSERT INTO file_attrs (fileid, attrid) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+      [fileId, attrId]
+    )
+  }
+}
+
+/**
+ * Fetch attribute IDs for multiple file IDs in one query.
+ * @param {string[]} fileIds
+ * @returns {Promise<Record<string, number[]>>}  map of fileId → attrId[]
+ */
+export const getAttrsForFileIds = async (fileIds) => {
+  if (!fileIds.length) return {}
+  const result = await pool.query(
+    'SELECT fileid, attrid FROM file_attrs WHERE fileid = ANY($1::text[])',
+    [fileIds]
+  )
+  const map = {}
+  for (const row of result.rows) {
+    if (!map[row.fileid]) map[row.fileid] = []
+    map[row.fileid].push(row.attrid)
+  }
+  return map
+}
+
+// ──────────────────────────────────────────────────────
+// Download logs
+// ──────────────────────────────────────────────────────
+
+// Create download_logs table if it doesn't exist yet
+pool
+  .query(
+    `CREATE TABLE IF NOT EXISTS download_logs (
+      id TEXT PRIMARY KEY NOT NULL,
+      fileid TEXT NOT NULL,
+      downloaderuserid TEXT NOT NULL,
+      ownerid TEXT,
+      mode TEXT NOT NULL,
+      watermarkvisible BOOLEAN DEFAULT FALSE,
+      watermarkinvisible BOOLEAN DEFAULT FALSE,
+      watermarkpayloadhash TEXT,
+      requestid TEXT,
+      timestamp TIMESTAMPTZ DEFAULT NOW()
+    )`
+  )
+  .catch((err) => logger.error('download_logs table init error:', err))
+
+/**
+ * Insert a download log entry.
+ * @param {{ id, fileId, downloaderUserId, ownerId, mode, watermarkVisible, watermarkInvisible, watermarkPayloadHash, requestId }} log
+ */
+export const addDownloadLog = async ({
+  id,
+  fileId,
+  downloaderUserId,
+  ownerId,
+  mode,
+  watermarkVisible = false,
+  watermarkInvisible = false,
+  watermarkPayloadHash = null,
+  requestId = null
+}) => {
+  await pool.query(
+    `INSERT INTO download_logs
+      (id, fileid, downloaderuserid, ownerid, mode, watermarkvisible, watermarkinvisible, watermarkpayloadhash, requestid)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [
+      id,
+      fileId,
+      downloaderUserId,
+      ownerId,
+      mode,
+      watermarkVisible,
+      watermarkInvisible,
+      watermarkPayloadHash,
+      requestId
+    ]
+  )
+}
+
 // logger.info('Database pool initialized')
 console.debug('StorageDatabase.js loaded.')

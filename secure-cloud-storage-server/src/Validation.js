@@ -95,9 +95,11 @@ const CTwSchema = z.object({
 export const UpdateFileRequestSchema = z.object({
   fileId: FileIdSchema,
   description: z.string(),
-  // Maybe should conenct to storage database via Config Manager
   permission: z.union([z.literal(0), z.literal(1), z.literal(2)]),
-  CTw: CTwSchema.nullable()
+  CTw: CTwSchema.nullable(),
+  // Tags and attrIds are now stored server-side (migrated from client SQLite)
+  tags: z.array(z.string().max(50)).max(5).optional().default([]),
+  attrIds: z.array(z.number().int().min(0)).optional().default([])
 })
 
 const TKSchema = z.object({
@@ -121,6 +123,21 @@ export const SearchFileRequestSchema = z.object({
   TK: TKSchema.optional()
 }).refine((v) => v.TKs?.length || v.TK, {
   message: 'Either TKs or TK must be provided.'
+})
+
+export const DownloadWithWatermarkRequestSchema = z.object({
+  fileId: FileIdSchema,
+  mode: z.enum(['original', 'watermark']),
+  watermark: z
+    .object({
+      visible: z.boolean(),
+      invisible: z.boolean(),
+      customNote: z.string().optional().default(''),
+      position: z.enum(['bottomRight', 'bottomLeft', 'diagonal']).optional().default('bottomRight'),
+      opacity: z.number().min(0).max(1).optional().default(0.3),
+      fontSize: z.number().min(8).max(48).optional().default(14)
+    })
+    .nullable()
 })
 
 // RequestManager.js
