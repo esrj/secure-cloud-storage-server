@@ -25,13 +25,23 @@ import {
   setFileTags,
   setFileAttrs,
   getTagsForFileIds,
-  getAttrsForFileIds
+  getAttrsForFileIds,
+  getAllUsers,
+  getUserById
 } from './StorageDatabase.js'
+import {
+  encodeTrackedUid,
+  decodeTrackedUid,
+  isFullTrackedUid,
+  findUserIdsByShortPrefix
+} from './WatermarkTracker.js'
 import { unlink } from 'node:fs/promises'
 import {
   checkFolderExistsForUser,
+  checkAdmin,
   checkLoggedIn,
   FileNotFoundErrorMsg,
+  NotAdminErrorMsg,
   getFilePath,
   InternalServerErrorMsg,
   InvalidArgumentErrorMsg,
@@ -46,6 +56,7 @@ import {
   DeleteFolderRequestSchema,
   DownloadFileRequestSchema,
   DownloadWithWatermarkRequestSchema,
+  ConfirmWatermarkDownloadRequestSchema,
   GetFileListRequestSchema,
   MoveFileRequestSchema,
   SearchFileRequestSchema,
@@ -569,12 +580,79 @@ const updateFileBinder = (socket) => {
   })
 }
 
+// ─── Pending watermark-download requests (two-phase commit) ──────────────────
+//
+// Why two phases:
+//
+// The watermark download flow has *four* failure points after the server says
+// "OK":
+//   (1) client downloads the encrypted blob (network / SFTP failure)
+//   (2) client decrypts (key / IV mismatch)
+//   (3) client applies the watermark (PDF/DOCX/image processing crash)
+//   (4) client writes the final file to disk (full disk, permission denied)
+//
+// If the server writes `download_logs` immediately on request, the audit log
+// claims "user X downloaded file Y at time T" even when none of (1)–(4)
+// actually succeeded. That's bad for two reasons:
+//   • False positives drown out the real forensic signal.
+//   • Users get blamed for downloads they never received.
+//
+// Fix: server holds the log entry in a `Map<requestId, pending>` and only
+// flushes to the DB when the client confirms a successful write. If the
+// client crashes, gets disconnected, or fails to confirm within the TTL, the
+// entry is dropped — no log, which truthfully reflects "we have no evidence
+// of a successful download".
+//
+// `requestId` is server-issued (the client cannot forge or replay one for a
+// different user / file), socket-bound (only the originating socket can
+// confirm it), and single-use (popped on the first confirm/cancel).
+//
+// TTL is generous (10 minutes) to accommodate slow downloads + large file
+// watermark processing. The sweep runs every minute.
+
+const PENDING_WM_DOWNLOAD_TTL_MS = 10 * 60 * 1000
+const PENDING_WM_DOWNLOAD_SWEEP_MS = 60 * 1000
+
+/** @type {Map<string, {
+ *   socketId: string,
+ *   fileId: string,
+ *   downloaderUserId: string,
+ *   ownerId: string,
+ *   mode: string,
+ *   watermarkVisible: boolean,
+ *   watermarkInvisible: boolean,
+ *   watermarkPayloadHash: string,
+ *   ts: string,
+ *   expiresAt: number
+ * }>} */
+const pendingWatermarkDownloads = new Map()
+
+setInterval(() => {
+  const now = Date.now()
+  for (const [id, entry] of pendingWatermarkDownloads) {
+    if (entry.expiresAt <= now) {
+      pendingWatermarkDownloads.delete(id)
+      logger.warn(`Pending watermark download ${id} expired (no client confirm within TTL).`)
+    }
+  }
+}, PENDING_WM_DOWNLOAD_SWEEP_MS).unref?.()
+
 // ─── Download with watermark (logging + auth metadata) ───────────────────────
 const downloadWithWatermarkBinder = (socket) => {
   /**
-   * Client requests a watermark download.
-   * Server: validates, logs to download_logs, returns authenticated watermark metadata.
-   * Actual watermarking is done client-side (E2E encryption means server has no plain file).
+   * Client requests a watermark download. Phase 1 of two:
+   *
+   * - Validate auth + file ownership.
+   * - Build the watermark meta and payload hash.
+   * - Stash the would-be `download_logs` row in `pendingWatermarkDownloads`
+   *   keyed by a fresh `requestId`.
+   * - Return `{ requestId, watermarkMeta }` to the client.
+   *
+   * The DB write happens later, on `confirm-watermark-download`. See the
+   * comment block above `pendingWatermarkDownloads` for rationale.
+   *
+   * Actual watermarking is done client-side (E2E encryption means server has
+   * no plain file).
    */
   socket.on('download-file-with-watermark', async (request, cb) => {
     try {
@@ -616,33 +694,202 @@ const downloadWithWatermarkBinder = (socket) => {
         .update(payloadStr)
         .digest('hex')
 
-      // Log download event
+      // Encode the userId with the server-only watermark tracking key BEFORE
+      // returning it. The client will embed this opaque value in the watermark.
+      // An attacker who tampers with an invisible watermark can only insert
+      // arbitrary uid strings — without the key they cannot synthesize the
+      // correct tracked uid for a different user, so frame attempts collapse
+      // (decoding will fail or return an unrecognized id).
+      let trackedUserId
       try {
-        await addDownloadLog({
-          id: randomUUID(),
-          fileId,
-          downloaderUserId: socket.userId,
-          ownerId: fileInfo.ownerId,
-          mode,
-          watermarkVisible: watermark?.visible ?? false,
-          watermarkInvisible: watermark?.invisible ?? false,
-          watermarkPayloadHash
-        })
-        logSocketInfo(socket, 'Download logged.', { fileId, mode })
-      } catch (logErr) {
-        logger.error('Failed to write download_log:', logErr)
-        // Non-fatal: continue anyway
+        trackedUserId = encodeTrackedUid(socket.userId)
+      } catch (e) {
+        logger.error('Failed to encode tracked uid:', e)
+        cb({ errorMsg: InternalServerErrorMsg })
+        return
       }
 
-      // Return authenticated metadata the client will embed in the watermark text
+      // Stash the would-be log row; commit happens in `confirm-watermark-download`.
+      const requestId = randomUUID()
+      pendingWatermarkDownloads.set(requestId, {
+        socketId: socket.id,
+        fileId,
+        downloaderUserId: socket.userId,
+        ownerId: fileInfo.ownerId,
+        mode,
+        watermarkVisible: watermark?.visible ?? false,
+        watermarkInvisible: watermark?.invisible ?? false,
+        watermarkPayloadHash,
+        ts,
+        expiresAt: Date.now() + PENDING_WM_DOWNLOAD_TTL_MS
+      })
+
       cb({
+        requestId,
         watermarkMeta: {
-          userId: socket.userId,
+          userId: trackedUserId,
           fileId,
           ts,
           payloadHash: watermarkPayloadHash
         }
       })
+    } catch (error) {
+      logSocketError(socket, error, request)
+      cb({ errorMsg: InternalServerErrorMsg })
+    }
+  })
+
+  /**
+   * Phase 2: client tells us whether the download landed on disk.
+   *
+   * - `success === true`  → flush the pending row into `download_logs`.
+   * - `success === false` → discard (no log, with a warn so ops can correlate
+   *   client-side errors against server state).
+   *
+   * Single-use: the entry is popped before we touch the DB, so a replayed
+   * confirm is a no-op (and logged at warn for visibility).
+   *
+   * Socket-bound: a confirm from a different socket than the one that
+   * requested the download is rejected — prevents one logged-in user from
+   * committing or cancelling another's pending entry by guessing requestIds.
+   */
+  socket.on('confirm-watermark-download', async (request, cb) => {
+    const ack = typeof cb === 'function' ? cb : () => {}
+    try {
+      const actionStr = 'Client confirms watermark download outcome'
+
+      const result = ConfirmWatermarkDownloadRequestSchema.safeParse(request)
+      if (!result.success) {
+        logInvalidSchemaWarning(socket, actionStr, result.error.issues, request)
+        ack({ errorMsg: InvalidArgumentErrorMsg })
+        return
+      }
+      const { requestId, success, errorMsg: clientErrMsg } = result.data
+
+      if (!checkLoggedIn(socket)) {
+        ack({ errorMsg: NotLoggedInErrorMsg })
+        return
+      }
+
+      const entry = pendingWatermarkDownloads.get(requestId)
+      if (!entry) {
+        logSocketWarning(socket, actionStr + ' but requestId unknown or expired.', { requestId })
+        ack({ ok: false, reason: 'unknown_or_expired' })
+        return
+      }
+      // Single-use: pop immediately so retries/replays don't double-commit.
+      pendingWatermarkDownloads.delete(requestId)
+
+      if (entry.socketId !== socket.id) {
+        logSocketWarning(socket, actionStr + ' but socket mismatch — possible replay.', {
+          requestId,
+          owningSocket: entry.socketId
+        })
+        ack({ errorMsg: NotLoggedInErrorMsg })
+        return
+      }
+
+      if (!success) {
+        logSocketInfo(socket, actionStr + ': failure reported, dropping pending log.', {
+          requestId,
+          fileId: entry.fileId,
+          reason: clientErrMsg
+        })
+        ack({ ok: true, committed: false })
+        return
+      }
+
+      try {
+        await addDownloadLog({
+          id: randomUUID(),
+          fileId: entry.fileId,
+          downloaderUserId: entry.downloaderUserId,
+          ownerId: entry.ownerId,
+          mode: entry.mode,
+          watermarkVisible: entry.watermarkVisible,
+          watermarkInvisible: entry.watermarkInvisible,
+          watermarkPayloadHash: entry.watermarkPayloadHash
+        })
+        logSocketInfo(socket, 'Download logged (after client confirm).', {
+          requestId,
+          fileId: entry.fileId,
+          mode: entry.mode
+        })
+        ack({ ok: true, committed: true })
+      } catch (logErr) {
+        logger.error('Failed to write download_log on confirm:', logErr)
+        // We've already popped the entry; nothing to roll back. Tell the
+        // client so it can surface the issue if it cares — but the download
+        // itself was successful.
+        ack({ ok: false, reason: 'log_write_failed' })
+      }
+    } catch (error) {
+      logSocketError(socket, error, request)
+      ack({ errorMsg: InternalServerErrorMsg })
+    }
+  })
+
+  /**
+   * Forensic trace endpoint: given a tracked uid (full v1... ciphertext) or a
+   * short hex prefix (as embedded in visible watermarks), return the matching
+   * user(s).
+   *
+   * Auth: caller must be logged in. This endpoint reveals user identity, so
+   * production deployments SHOULD restrict it to admin/manager roles. Marked
+   * with a TODO until the role system lands.
+   */
+  socket.on('decode-watermark-uid', async (request, cb) => {
+    try {
+      const actionStr = 'Client requests watermark uid decode'
+      logSocketInfo(socket, actionStr + '.', { value: request?.value?.slice?.(0, 16) })
+
+      if (!checkLoggedIn(socket)) {
+        cb({ errorMsg: NotLoggedInErrorMsg })
+        return
+      }
+      // Admin-only: decoding a watermark to a person is a forensic action (README #9).
+      if (!checkAdmin(socket)) {
+        cb({ errorMsg: NotAdminErrorMsg })
+        return
+      }
+      const value = typeof request?.value === 'string' ? request.value.trim() : ''
+      if (value.length === 0) {
+        cb({ errorMsg: InvalidArgumentErrorMsg })
+        return
+      }
+
+      let candidateIds = []
+      if (isFullTrackedUid(value)) {
+        // Direct decryption — most precise path, used when the invisible
+        // watermark survived intact.
+        try {
+          const plain = decodeTrackedUid(value)
+          candidateIds = [plain]
+        } catch (e) {
+          logSocketWarning(socket, actionStr + ' but decode failed.', { error: e?.message })
+          cb({ matches: [], reason: 'decode_failed' })
+          return
+        }
+      } else {
+        // Short prefix lookup (e.g. 8 hex chars from the visible watermark).
+        // O(N) over user table; fine for the expected scale of this system.
+        const allUsers = await getAllUsers()
+        candidateIds = findUserIdsByShortPrefix(allUsers, value)
+      }
+
+      const matches = []
+      for (const id of candidateIds) {
+        const u = await getUserById(id)
+        if (u) {
+          matches.push({
+            id: u.id,
+            name: u.name,
+            email: u.email,
+            status: u.status
+          })
+        }
+      }
+      cb({ matches })
     } catch (error) {
       logSocketError(socket, error, request)
       cb({ errorMsg: InternalServerErrorMsg })

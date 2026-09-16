@@ -10,6 +10,8 @@ import { logger, logSocketInfo } from './Logger.js'
 import { allFileBinder } from './FileManager.js'
 import authenticationBinder from './Authentication.js'
 import { requestBinder } from './RequestManager.js'
+import { adminBinder } from './AdminManager.js'
+import { agentLogBinder } from './AgentLogManager.js'
 import ConfigManager from './ConfigManager.js'
 import { createServer } from 'node:https'
 import { readFileSync } from 'node:fs'
@@ -63,6 +65,8 @@ io.on('connection', (socket) => {
   authenticationBinder(socket)
   allFileBinder(socket)
   requestBinder(socket, io)
+  agentLogBinder(socket)
+  adminBinder(socket)
 })
 
 const emitToSocket = (socketId, event, ...data) => {

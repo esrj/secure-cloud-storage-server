@@ -65,6 +65,7 @@ settings: # Other settings
   uploadExpireTimeMin: 10
   emailAuthExpireTimeMin: 5
   emailAuthLength: 6
+  agentLogMaxChars: 8000 # 智慧搜尋對話紀錄單則訊息保存上限
 trustedAuthority:
   url: 'localhost:2999'
 smtp:
@@ -75,3 +76,5 @@ smtp:
   enabled: true
   useMailerSend: false
   apiKey: ''
+admin: # 啟動與註冊時，email 在此清單者自動成為管理員；亦可直接在資料庫設定 users.role
+  emails: []

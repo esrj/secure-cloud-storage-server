@@ -1,11 +1,13 @@
 /**
  * This file handles operations related to blockchain. Including initializing wallet, communicating with smart contract.
  */
-import { Contract, JsonRpcProvider, Wallet } from 'ethers'
+import { Contract, JsonRpcProvider, Wallet, formatEther } from 'ethers'
 import { readFileSync, writeFileSync } from 'node:fs'
 import ConfigManager from './ConfigManager.js'
 import { logger } from './Logger.js'
 import { bigIntToUuid } from './Utils.js'
+
+const TX_WAIT_TIMEOUT_MS = 60_000
 
 /**
  * Converts a UUID string to a BigInt for use in smart contracts.
@@ -28,6 +30,24 @@ export function uuidToBigInt(uuidString) {
 }
 
 /**
+ * Race tx.wait() against a timeout so write-txs never hang the server forever.
+ * @param {import('ethers').TransactionResponse} tx
+ * @returns {Promise<import('ethers').TransactionReceipt>}
+ */
+async function waitWithTimeout(tx) {
+  const receipt = await Promise.race([
+    tx.wait(),
+    new Promise((_, reject) =>
+      setTimeout(
+        () => reject(new Error(`tx ${tx.hash} not mined within ${TX_WAIT_TIMEOUT_MS / 1000}s`)),
+        TX_WAIT_TIMEOUT_MS
+      )
+    )
+  ])
+  return receipt
+}
+
+/**
  * Manages smart contract communication
  */
 class BlockchainManager {
@@ -40,13 +60,74 @@ class BlockchainManager {
       const abi = readFileSync(ConfigManager.blockchain.abiPath, 'utf-8')
       const url = ConfigManager.blockchain.jsonRpcUrl
       const contractAddr = ConfigManager.blockchain.contractAddr
-      const provider = new JsonRpcProvider(url)
-      const wallet = this.readOrCreateWallet(ConfigManager.blockchain.walletKeyPath, provider)
+      this.provider = new JsonRpcProvider(url)
+      const wallet = this.readOrCreateWallet(ConfigManager.blockchain.walletKeyPath, this.provider)
+      this.wallet = wallet
       this.contract = new Contract(contractAddr, abi, wallet)
       logger.info(`Blockchain Manager initialized with wallet address: ${wallet.address}.`)
     } catch (error) {
       logger.error(error)
     }
+  }
+
+  /**
+   * Run once at startup — log wallet balance and role status so operators can
+   * immediately see if the server wallet is misconfigured.
+   * Also resets the nonce counter to the on-chain confirmed value.
+   */
+  async diagnose() {
+    if (!ConfigManager.blockchain.enabled || !this.wallet) return
+    try {
+      const addr = this.wallet.address
+      const balance = await this.provider.getBalance(addr)
+      logger.info(`[Blockchain] Server wallet ${addr} balance: ${formatEther(balance)} ETH`)
+
+      const feeData = await this.provider.getFeeData()
+      const gasPrice = feeData.gasPrice ?? 0n
+      logger.info(`[Blockchain] Chain gas price: ${gasPrice}`)
+
+      if (balance === 0n && gasPrice > 0n) {
+        logger.warn(
+          `[Blockchain] Server wallet has 0 ETH and chain gas price is ${gasPrice} — ` +
+            `write transactions will fail. Please fund the wallet.`
+        )
+      } else if (balance === 0n) {
+        logger.info(`[Blockchain] Server wallet has 0 ETH but chain gas price is 0 — transactions should still work.`)
+      }
+
+      const confirmed = await this.provider.getTransactionCount(addr, 'latest')
+      const pending = await this.provider.getTransactionCount(addr, 'pending')
+      if (pending !== confirmed) {
+        logger.warn(
+          `[Blockchain] Nonce mismatch — confirmed: ${confirmed}, pending: ${pending}. ` +
+            `Will use confirmed nonce to avoid "nonce too distant" errors.`
+        )
+      }
+      logger.info(`[Blockchain] Confirmed nonce: ${confirmed}`)
+
+      const serverRole = await this.contract.SERVER_ROLE()
+      const hasServer = await this.contract.hasRole(serverRole, addr)
+      logger.info(`[Blockchain] Server wallet has SERVER_ROLE: ${hasServer}`)
+      if (!hasServer) {
+        logger.error(
+          `[Blockchain] Server wallet ${addr} does NOT have SERVER_ROLE on contract ` +
+            `${ConfigManager.blockchain.contractAddr}. ` +
+            `setClientStatus / setFileVerification calls will revert. ` +
+            `Ask the contract admin to run: grantRole(SERVER_ROLE, "${addr}").`
+        )
+      }
+    } catch (err) {
+      logger.warn(`[Blockchain] Startup diagnosis failed: ${err.message}`)
+    }
+  }
+
+  /**
+   * Get the next nonce from the confirmed on-chain count, bypassing the node's
+   * "pending" pool which may contain stale transactions from prior server runs.
+   * @returns {Promise<number>}
+   */
+  async #freshNonce() {
+    return await this.provider.getTransactionCount(this.wallet.address, 'latest')
   }
 
   /**
@@ -92,9 +173,40 @@ class BlockchainManager {
    */
   async setClientStatus(clientAddr, status) {
     if (!ConfigManager.blockchain.enabled) return
-    const tx = await this.contract.setClientStatus(clientAddr, status)
-    await tx.wait()
+    const nonce = await this.#freshNonce()
+    const tx = await this.contract.setClientStatus(clientAddr, status, { nonce })
+    await waitWithTimeout(tx)
     logger.info(`set client ${clientAddr} status to ${status}`)
+  }
+
+  /**
+   * Check whether a client address already holds CLIENT_ROLE on the contract.
+   * Uses a read-only call — no gas consumed.
+   * @param {string} clientAddr blockchain address of the client
+   * @returns {Promise<boolean>}
+   * @throws Any error occurred.
+   */
+  async hasClientRole(clientAddr) {
+    if (!ConfigManager.blockchain.enabled) return true
+    const role = await this.contract.CLIENT_ROLE()
+    return await this.contract.hasRole(role, clientAddr)
+  }
+
+  /**
+   * Ensure a client has CLIENT_ROLE on the contract.
+   * Checks first (free read call); only submits a write transaction if the role
+   * is actually missing. Safe to call on every login as a safety net.
+   * @param {string} clientAddr blockchain address of the client
+   * @throws Any error occurred.
+   */
+  async ensureClientRole(clientAddr) {
+    if (!ConfigManager.blockchain.enabled) return
+    const alreadyGranted = await this.hasClientRole(clientAddr)
+    if (!alreadyGranted) {
+      logger.info(`CLIENT_ROLE missing for ${clientAddr} — granting via setClientStatus.`)
+      await this.setClientStatus(clientAddr, true)
+      logger.info(`CLIENT_ROLE granted to ${clientAddr}.`)
+    }
   }
 
   /**
@@ -107,13 +219,15 @@ class BlockchainManager {
    */
   async setFileVerification(fileId, fileOwnerAddr, verificationInfo) {
     if (!ConfigManager.blockchain.enabled) return
+    const nonce = await this.#freshNonce()
     const tx = await this.contract.setFileVerification(
       uuidToBigInt(fileId),
       fileOwnerAddr,
-      verificationInfo
+      verificationInfo,
+      { nonce }
     )
     logger.info(`set verification for ${fileId}`)
-    return await tx.wait()
+    return await waitWithTimeout(tx)
   }
 
   /**
@@ -126,13 +240,15 @@ class BlockchainManager {
    */
   async addAuthRecord(fileId, requestorAddr, authorizerAddr, authInfo) {
     if (!ConfigManager.blockchain.enabled) return
+    const nonce = await this.#freshNonce()
     const tx = await this.contract.addAuthorization(
       uuidToBigInt(fileId),
       requestorAddr,
       authorizerAddr,
-      authInfo
+      authInfo,
+      { nonce }
     )
-    await tx.wait()
+    await waitWithTimeout(tx)
     logger.info(`added authorization record for file ${fileId}`)
   }
 
@@ -158,6 +274,7 @@ class BlockchainManager {
     authInfo = 'agreed'
   ) {
     if (!ConfigManager.blockchain.enabled) return
+    const nonce = await this.#freshNonce()
     const tx = await this.contract.reencryptFile(
       uuidToBigInt(fileId),
       BigInt(fileHash),
@@ -165,10 +282,11 @@ class BlockchainManager {
       requestorAddr,
       authorizerAddr,
       verificationInfo,
-      authInfo
+      authInfo,
+      { nonce }
     )
     logger.info(`Uploaded, verified and added record for reencrypted file ${fileId}.`)
-    return await tx.wait()
+    return await waitWithTimeout(tx)
   }
 
   /**

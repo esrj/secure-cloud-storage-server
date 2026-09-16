@@ -1,0 +1,794 @@
+# Secure Cloud Storage（機敏雲端）
+
+這是一套以桌面 Client 為入口的加密雲端儲存系統。檔案內容在 Electron Client 端先加密，Cloud Server 保存密文與 metadata；Ethereum 相容鏈保存檔案雜湊與授權紀錄；Trusted Authority（TA）管理 Attribute-Based Searchable Encryption（ABSE）公開參數、全域屬性與使用者搜尋金鑰。
+
+> 本文件依 2026-08-16 工作目錄中的實際原始碼整理，包含尚未提交的 `SchemaInitializer.js`、`WatermarkTracker.js` 與目前 Client 工作樹。若既有子目錄 README、SQL 檔或建置產物與 `src/` 不一致，以目前 `src/` 執行路徑為準。這是架構與實作說明，不等同正式安全稽核報告。
+
+快速導覽：[架構總覽](#架構總覽) · [功能與負責檔案](#目前功能與主要負責檔案) · [核心資料流](#核心資料流) · [Code graph](#code-graph) · [資料模型](#資料模型與儲存位置) · [對外介面](#對外介面) · [設定與啟動](#設定與本機啟動) · [AI 資料邊界](#ai-功能設定與資料邊界) · [安全模型](#安全模型與重要資產) · [已知限制](#已知限制與安全注意事項)
+
+## 系統重點
+
+- 檔案內容在 Client 以 AES-256-CBC 加密；隨機 AES key/IV 再以 Proxy Re-Encryption（PRE）封裝，Server 不必取得檔案明文即可協助分享。
+- Server 以 `FileUploaded` event 的 hash 比對收到的密文，成功後再寫入 `FileVerified`；Client 下載時查詢兩種 event 並核對密文 SHA-256。正常下載目前實際依賴區塊鏈。
+- Permission `1` 且具有非空 tags/CTw 的公開檔案可用 ABSE 加密索引與使用者屬性搜尋；TA 保存 ABSE master material，並依使用者屬性簽發搜尋金鑰。
+- 支援檔案/資料夾 CRUD、單檔與批次下載、存取申請、PRE 重加密分享、帳號備份復原、浮水印與下載稽核、管理員/使用者兩層權限與智慧搜尋對話紀錄稽核。
+- 智慧分類使用本機 Qwen GGUF，不送出檔案內容；智慧搜尋 Agent 預設使用本機 Ollama 模型（`agent.provider: ollama`），查詢與 metadata 不出本機，設定為 `gemini` 時才會將查詢、對話與篩選後的公開 metadata 送往 Gemini。每輪智慧搜尋對話都會保存到 Cloud Server（`agent_conversations`/`agent_messages`）供管理員稽核。
+- Runtime 由三個獨立程式組成：Electron Client、Cloud Server、Trusted Authority，另依賴 PostgreSQL、Ethereum 相容節點/合約與可選的郵件服務。
+
+## 架構總覽
+
+```mermaid
+flowchart LR
+  subgraph Desktop["Electron desktop client"]
+    UI["React renderer"] -->|"contextBridge / IPC"| Main["Electron main"]
+    Main --> Crypto["AES + PRE"]
+    Main --> LocalAI["Qwen local classifier"]
+    Main --> WatermarkProcessor["Watermark processor"]
+    UI --> WatermarkDetector["Watermark detector"]
+  end
+
+  subgraph Cloud["Cloud server"]
+    Control["HTTPS + Socket.IO control plane"]
+    Transfer["HTTPS / FTPS / SFTP data plane"]
+    Services["Auth / File / Request / Search / Audit"]
+    PG[("Main PostgreSQL")]
+    SharePG[("Secret-share PostgreSQL × 3")]
+    Blob[("uploads/userId/fileId")]
+    Control --> Services
+    Transfer --> Blob
+    Services --> PG
+    Services --> SharePG
+    Services --> Blob
+  end
+
+  subgraph Authority["Trusted Authority"]
+    TAAPI["HTTPS /pp + Socket.IO auth"]
+    TACore["ABSE SetUp / KeyGen"]
+    TADB[("SQLite TA.db")]
+    TAAPI --> TACore --> TADB
+  end
+
+  Main -->|"Socket.IO control"| Control
+  Main -->|"encrypted file bytes"| Transfer
+  Main -->|"public parameters / search key"| TAAPI
+  Services -->|"public parameters"| TAAPI
+  TAAPI -->|"verify registered public key"| Control
+  Main -->|"file hash / event lookup / authorization"| Chain["Ethereum-compatible contract"]
+  Services -->|"verification / role / authorization tx"| Chain
+  Main -->|"query + public metadata only"| AgentLLM["本機 Ollama（預設）/ Gemini API"]
+  Services --> Mail["SMTP / MailerSend"]
+```
+
+### 三個主要元件
+
+| 目錄 | 技術 | 職責 | 入口 |
+|---|---|---|---|
+| [`secure-cloud-storage-client/`](secure-cloud-storage-client/) | Electron 39、React 18、Node.js | UI、金鑰、檔案加解密、鏈上驗證、ABSE trapdoor、浮水印、本機分類與 Agent | [`src/main/index.js`](secure-cloud-storage-client/src/main/index.js)、[`src/renderer/src/App.jsx`](secure-cloud-storage-client/src/renderer/src/App.jsx) |
+| [`secure-cloud-storage-server/`](secure-cloud-storage-server/) | Node.js ESM、Express 5、Socket.IO、PostgreSQL | Session、metadata、密文傳輸、上傳驗證、PRE proxy、請求、搜尋、稽核 | [`index.js`](secure-cloud-storage-server/index.js) |
+| [`trusted-authority/`](trusted-authority/) | Node.js ESM、mcl-wasm、SQLite | ABSE 參數、全域屬性、使用者屬性與搜尋金鑰 | [`index.js`](trusted-authority/index.js) |
+
+## 權限語意
+
+權限常數定義於 [`Types.jsx`](secure-cloud-storage-client/src/renderer/src/components/Types.jsx)。目前語意如下：
+
+| 值 | UI 名稱 | 公開 ABSE 搜尋 | 他人可提出檔案申請 | 說明 |
+|---:|---|---|---|---|
+| `0` | 私人 | 否 | 否 | 僅目前擁有者可操作與下載。 |
+| `1` | 公開 | 是 | 是 | 更新 metadata 時可建立 ABSE 索引；公開搜尋只回傳此權限。 |
+| `2` | 不公開 | 否 | 是 | 不會出現在公開搜尋，但知道 file UUID 的使用者仍可提出申請。 |
+
+> 「公開」不等於可直接下載。非擁有者仍須提出申請，原擁有者同意後，Server 才會替申請人建立一份新的私人密文紀錄。
+
+## 目前功能與主要負責檔案
+
+| 功能 | 現行行為 | 主要負責檔案 |
+|---|---|---|
+| Electron 啟動與 IPC | 建立所有 manager、BrowserWindow、preload API、登入後首頁載入與程式生命週期。現行業務 UI 主要透過 `window.electronAPI` 呼叫 main；preload 另暴露 toolkit 的通用 `window.electron.ipcRenderer`，安全面仍應收斂。 | [`client/src/main/index.js`](secure-cloud-storage-client/src/main/index.js)<br>[`preload/index.js`](secure-cloud-storage-client/src/preload/index.js)<br>[`App.jsx`](secure-cloud-storage-client/src/renderer/src/App.jsx) |
+| 使用者註冊與登入 | 以 PRE public key 送出登入/註冊；Server 回傳加密 challenge，Client 私鑰解密後回覆，藉此證明持有私鑰。註冊另包含姓名、Email、鏈上 address 與 Email OTP。 | [`client/LoginManager.js`](secure-cloud-storage-client/src/main/LoginManager.js)<br>[`client/KeyManager.js`](secure-cloud-storage-client/src/main/KeyManager.js)<br>[`server/Authentication.js`](secure-cloud-storage-server/src/Authentication.js)<br>[`server/UserLoginInfo.js`](secure-cloud-storage-server/src/UserLoginInfo.js) |
+| PRE 與本機金鑰 | 首次啟動建立 PRE encryption/signing key pairs；支援 Level-1、Level-2 解密與 rekey 產生。PRE keys 和 blockchain wallet key 位於 Electron userData。 | [`KeyManager.js`](secure-cloud-storage-client/src/main/KeyManager.js)<br>[`BlockchainManager.js`](secure-cloud-storage-client/src/main/BlockchainManager.js)<br>[`CryptoHandler.js`](secure-cloud-storage-server/src/CryptoHandler.js) |
+| 檔案/資料夾管理 | 目前資料夾列表、麵包屑導覽、建立/刪除空資料夾、刪檔、移動檔案、描述/權限/標籤/屬性更新。 | [`client/FileManager.js`](secure-cloud-storage-client/src/main/FileManager.js)<br>[`FileTable.jsx`](secure-cloud-storage-client/src/renderer/src/components/FileTable.jsx)<br>[`FileDetailDialog.jsx`](secure-cloud-storage-client/src/renderer/src/components/FileDetailDialog.jsx)<br>[`server/FileManager.js`](secure-cloud-storage-server/src/FileManager.js)<br>[`StorageDatabase.js`](secure-cloud-storage-server/src/StorageDatabase.js) |
+| 加密上傳 | Client 以 AES-256-CBC 串流加密，PRE 封裝 AES key/IV，先以 Socket.IO 取得 file UUID，再用 HTTPS/FTPS/SFTP 傳密文；上傳與 hash 完成後送出鏈上交易。Client 上傳 queue concurrency 為 3，鏈上交易 queue 為 1。 | [`client/FileManager.js`](secure-cloud-storage-client/src/main/FileManager.js)<br>[`AESModule.js`](secure-cloud-storage-client/src/main/AESModule.js)<br>[`FileUploadCoordinator.js`](secure-cloud-storage-client/src/main/FileUploadCoordinator.js)<br>[`HttpsFileProcess.js`](secure-cloud-storage-client/src/main/HttpsFileProcess.js)<br>[`FtpsFileProcess.js`](secure-cloud-storage-client/src/main/FtpsFileProcess.js)<br>[`SftpFileProcess.js`](secure-cloud-storage-client/src/main/SftpFileProcess.js) |
+| Server 上傳驗證 | Server 對收到的**密文字節**做 MIME sniff、計算 SHA-256，等待 `FileUploaded` event，比對成功後送出 `setFileVerification` 並寫入 DB；逾時/不符則刪除檔案。這不是原始檔 malware/content scanning，且隨機密文仍可能誤撞 magic bytes。 | [`UploadVerifier.js`](secure-cloud-storage-server/src/UploadVerifier.js)<br>[`BlockchainManager.js`](secure-cloud-storage-server/src/BlockchainManager.js)<br>[`HttpsServer.js`](secure-cloud-storage-server/src/HttpsServer.js)<br>[`FtpsServer.js`](secure-cloud-storage-server/src/FtpsServer.js)<br>[`SftpServer.js`](secure-cloud-storage-server/src/SftpServer.js) |
+| 單檔下載與完整性驗證 | 先取得 PRE capsule、擁有者與上鏈 block numbers，查指定 block 的 `FileVerified`/`FileUploaded`。下載串流同時計算 ciphertext SHA-256 並 AES 解密至 output path（浮水印流程使用暫存檔）；完成後才比對鏈上 hash，不符即刪除已寫入檔案，通過才保留/套浮水印。 | [`client/FileManager.js`](secure-cloud-storage-client/src/main/FileManager.js)<br>[`AESModule.js`](secure-cloud-storage-client/src/main/AESModule.js)<br>[`client/BlockchainManager.js`](secure-cloud-storage-client/src/main/BlockchainManager.js)<br>[`server/HttpsServer.js`](secure-cloud-storage-server/src/HttpsServer.js) |
+| 批次下載 | 一次選目的資料夾，逐檔下載（concurrency 1），同名檔加 `(2)` 等 suffix；取消會停止後續檔案，不中斷當前檔案。UI 顯示每檔與整批進度。 | [`BatchDownloadManager.js`](secure-cloud-storage-client/src/main/BatchDownloadManager.js)<br>[`BatchDownloadDialog.jsx`](secure-cloud-storage-client/src/renderer/src/components/BatchDownloadDialog.jsx)<br>[`BatchDownloadProgress.jsx`](secure-cloud-storage-client/src/renderer/src/components/BatchDownloadProgress.jsx) |
+| 檔案存取申請 | Requester 針對公開/不公開檔案建立 request；Owner 可回覆、同意或拒絕。Client 白名單自動同意、黑名單自動拒絕 pending requests。 | [`client/RequestManager.js`](secure-cloud-storage-client/src/main/RequestManager.js)<br>[`server/RequestManager.js`](secure-cloud-storage-server/src/RequestManager.js)<br>[`RequestTable.jsx`](secure-cloud-storage-client/src/renderer/src/components/RequestTable.jsx)<br>[`ReplyTable.jsx`](secure-cloud-storage-client/src/renderer/src/components/ReplyTable.jsx) |
+| PRE 分享 | Owner 同意時 Client 產生 requester-specific rekey。Server 只重加密 AES key capsule、複製原密文，以新 UUID 在 requester 名下建立 permission `0` 的檔案，並寫鏈上授權/重加密紀錄。 | [`client/RequestManager.js`](secure-cloud-storage-client/src/main/RequestManager.js)<br>[`KeyManager.js`](secure-cloud-storage-client/src/main/KeyManager.js)<br>[`server/RequestManager.js`](secure-cloud-storage-server/src/RequestManager.js)<br>[`CryptoHandler.js`](secure-cloud-storage-server/src/CryptoHandler.js) |
+| ABSE metadata 與搜尋 | Permission `1` 且 tags 非空時，Client 才產生 CTw/CT/CT*；沒有 tags 的公開檔不具可搜尋索引。查詢時每個 tag 建立 trapdoor；Server 驗證 trapdoor 與明文 tag 的綁定後做 OR 搜尋、去重，回傳 permission `1` 且非本人擁有的結果。每次最多 5 tags。 | [`client/ABSEManager.js`](secure-cloud-storage-client/src/main/ABSEManager.js)<br>[`server/ABSEManager.js`](secure-cloud-storage-server/src/ABSEManager.js)<br>[`server/FileManager.js`](secure-cloud-storage-server/src/FileManager.js)<br>[`PublicTable.jsx`](secure-cloud-storage-client/src/renderer/src/components/PublicTable.jsx)<br>[`SearchBar.jsx`](secure-cloud-storage-client/src/renderer/src/components/SearchBar.jsx) |
+| TA 搜尋金鑰 | Client 取得 `/pp` 後，以 PRE challenge 向 TA 證明已註冊且持有私鑰；TA 讀取 user attributes，建立向量 `y`，以 BLS12-381 `KeyGen` 回傳 ABSE search key。 | [`TA/index.js`](trusted-authority/index.js)<br>[`TrustedAuthority.js`](trusted-authority/src/TrustedAuthority.js)<br>[`TA/Database.js`](trusted-authority/src/Database.js)<br>[`TA/Communication.js`](trusted-authority/src/Communication.js) |
+| 帳號備份與復原 | Client 將 wallet private key 與 PRE keys 以額外密碼衍生的 AES key 加密，再產生 10 份、threshold 2 的 Shamir shares；預設三個 share DB 各保存前 3 份中的一份。復原需 Email OTP、至少 2 份可用 share 與原額外密碼。 | [`SecretSharing.js`](secure-cloud-storage-client/src/main/SecretSharing.js)<br>[`client/LoginManager.js`](secure-cloud-storage-client/src/main/LoginManager.js)<br>[`server/SecretShareDatabase.js`](secure-cloud-storage-server/src/SecretShareDatabase.js)<br>[`server/Authentication.js`](secure-cloud-storage-server/src/Authentication.js) |
+| Client SQLite 備份 | 舊版 tags/attrs 已搬至 PostgreSQL，本機 SQLite 目前主要是相容/placeholder；關窗時仍以 PRE secret material 衍生 AES key 加密，上傳為使用者目錄的 `database.db`，復原時下載解密。 | [`DatabaseManager.js`](secure-cloud-storage-client/src/main/DatabaseManager.js)<br>[`HttpsServer.js`](secure-cloud-storage-server/src/HttpsServer.js) |
+| 下載浮水印 | PDF、PNG、JPEG、DOCX、TXT 支援。現行「原檔」模式對支援格式仍加入不可視追蹤資訊；「浮水印」模式加入可視與不可視內容。Server 看不到解密後檔案，實際轉換在 Client。 | [`WatermarkProcessor.js`](secure-cloud-storage-client/src/main/WatermarkProcessor.js)<br>[`DownloadOptionsDialog.jsx`](secure-cloud-storage-client/src/renderer/src/components/DownloadOptionsDialog.jsx)<br>[`server/FileManager.js`](secure-cloud-storage-server/src/FileManager.js) |
+| 浮水印下載稽核 | Server 以 server-only `watermark.key` 產生 tracked UID，先建立 socket-bound pending request；只有 Client 確認檔案成功落盤才寫 `download_logs`。Request single-use、TTL 10 分鐘。 | [`WatermarkTracker.js`](secure-cloud-storage-server/src/WatermarkTracker.js)<br>[`server/FileManager.js`](secure-cloud-storage-server/src/FileManager.js)<br>[`StorageDatabase.js`](secure-cloud-storage-server/src/StorageDatabase.js) |
+| 浮水印追蹤/鑑識（管理員） | Renderer 本機解析 PDF keywords/text、PNG 的 `tEXt`/R-channel LSB、JPEG `COM` metadata（detector 仍 best-effort 試 LSB）、DOCX custom property/XML、TXT marker/zero-width chars；完整 `v1...` tracked UID 會自動送 Server 驗證，短 prefix 則手動比對。檔案 bytes 不會為偵測而上傳。頁面與 `decode-watermark-uid` 皆限 `users.role = admin`；解出使用者後同頁列出其 `download_logs`（`admin-user-download-logs`），形成「外流檔案 → 下載者 → 何時下載哪個檔」的追溯鏈。 | [`watermarkDetector.js`](secure-cloud-storage-client/src/renderer/src/watermarkDetector.js)<br>[`WatermarkDetectPage.jsx`](secure-cloud-storage-client/src/renderer/src/components/WatermarkDetectPage.jsx)<br>[`WatermarkTracker.js`](secure-cloud-storage-server/src/WatermarkTracker.js) |
+| 本機智慧分類 | 上傳前可選 `off`、`fast`、`medium`。從 TXT/MD/PDF/DOCX 擷取文字，使用本機 Qwen GGUF 分成海軍、陸軍、空軍、聯合作戰、演訓戰備、其他；上傳完成後由使用者確認並批次套用 metadata。 | [`ClassifyService.js`](secure-cloud-storage-client/src/main/services/ClassifyService.js)<br>[`TextExtractService.js`](secure-cloud-storage-client/src/main/services/TextExtractService.js)<br>[`LlamaCppClient.js`](secure-cloud-storage-client/src/main/services/LlamaCppClient.js)<br>[`PostUploadDialog.jsx`](secure-cloud-storage-client/src/renderer/src/components/PostUploadDialog.jsx) |
+| 管理員權限與稽核 | `users.role`（`admin`/`user`）於登入時讀入 `socket.role`，Server 端 `checkAdmin` 把關所有 `admin-*` 事件與 `decode-watermark-uid`；管理員來源為 Server `admin.emails`（啟動與註冊時自動設定）或直接改 DB。管理員頁「使用者管理」列出所有使用者（角色、狀態、檔案數、對話數），唯一動作是「下載對話紀錄」：main 以 `admin-export-conversations` 取回後寫成 JSON。NavBar 只對 admin 顯示管理頁籤，真正邊界在 Server。 | [`AdminManager.js`](secure-cloud-storage-server/src/AdminManager.js)<br>[`server/Utils.js`](secure-cloud-storage-server/src/Utils.js)<br>[`adminIpc.js`](secure-cloud-storage-client/src/main/ipc/adminIpc.js)<br>[`AdminUsersPage.jsx`](secure-cloud-storage-client/src/renderer/src/components/AdminUsersPage.jsx)<br>[`NavBar.jsx`](secure-cloud-storage-client/src/renderer/src/components/NavBar.jsx) |
+| 智慧搜尋 Agent（Ollama/Gemini） | Renderer 把目前已載入資料夾清單交給 main；Ollama provider 可搜尋清單內全部（含私人）檔案，Gemini provider 依傳入的 `perm===1` 只篩公開 metadata。LLM 先把自然語言轉成 JSON filter（解析後有 dotted-key 正規化）；本機 JS hard-filter/rank top 20，再由 LLM 摘要。LLM 失敗時退回本機 keyword search。Provider 由 `agent.provider` 決定：預設 `ollama`（本機 `http://localhost:11434`，模型未指定時自動選用 qwen 優先的已安裝模型，`num_ctx` 預設 8192、關閉 thinking），設為 `gemini` 才走 Gemini API。此 public-only gate 沒有向 Server 重新取資料/授權。每輪對話（使用者訊息、回覆、命中檔案 ID、provider）以 `agent-log` 保存於 Server，登入時以 `agent-my-history` 回填最近一段對話，清除對話即開新 conversation。 | [`AgentService.js`](secure-cloud-storage-client/src/main/services/AgentService.js)<br>[`MetadataCollector.js`](secure-cloud-storage-client/src/main/services/MetadataCollector.js)<br>[`LlmClient.js`](secure-cloud-storage-client/src/main/services/LlmClient.js)<br>[`OllamaClient.js`](secure-cloud-storage-client/src/main/services/OllamaClient.js)<br>[`GeminiClient.js`](secure-cloud-storage-client/src/main/services/GeminiClient.js)<br>[`AgentPage.jsx`](secure-cloud-storage-client/src/renderer/src/components/AgentPage.jsx)<br>[`AgentLogManager.js`](secure-cloud-storage-server/src/AgentLogManager.js) |
+| Schema 與資料庫啟動 | Server 啟動時以 idempotent DDL 建立/補齊主 DB 與 secret-share DB schema；主 DB 失敗會中止，個別 share DB 失敗只警告。 | [`SchemaInitializer.js`](secure-cloud-storage-server/src/SchemaInitializer.js)<br>[`StorageDatabase.js`](secure-cloud-storage-server/src/StorageDatabase.js)<br>[`SecretShareDatabase.js`](secure-cloud-storage-server/src/SecretShareDatabase.js) |
+| 管理與日誌 | Cloud CLI 可看使用者、線上狀態、檔案、requests/responses，並啟用/停用/刪除/更新帳號；TA CLI 管理全域與使用者屬性。Server CLI 透過 mode `0600` 的 `/tmp/log.sock` 取得線上資料與寫管理 log。 | [`server/CLI.js`](secure-cloud-storage-server/CLI.js)<br>[`CLIListener.js`](secure-cloud-storage-server/src/CLIListener.js)<br>[`TA/CLI.js`](trusted-authority/CLI.js)<br>[`Logger.js`](secure-cloud-storage-server/src/Logger.js) |
+
+## 使用者介面
+
+Renderer 的六個主要頁面由 [`MainView.jsx`](secure-cloud-storage-client/src/renderer/src/components/MainView.jsx) 切換：
+
+1. **智慧搜尋**：對目前已載入資料夾中的公開 metadata 做自然語言查詢。
+2. **公開列表**：輸入至多五個 tag，以 ABSE trapdoor 搜尋；它是「搜尋結果頁」，不是自動列出所有公開檔案。
+3. **檔案列表**：個人檔案/資料夾、上傳、選取、批次下載、移動、刪除與 metadata 編輯。
+4. **回覆列表**：本人提出的申請及 Owner 的回覆。
+5. **請求列表**：別人對本人檔案提出的申請、同意/拒絕與黑白名單。
+6. **浮水印偵測**：本機檢查可視/不可視標記、顯示 payload 與追蹤結果。
+
+帳號註冊/資訊、備份/復原為 NavBar 對話框；主要元件在 [`RegisterDialog.jsx`](secure-cloud-storage-client/src/renderer/src/components/RegisterDialog.jsx)、[`ProfileDialog.jsx`](secure-cloud-storage-client/src/renderer/src/components/ProfileDialog.jsx)、[`BackupDialog.jsx`](secure-cloud-storage-client/src/renderer/src/components/BackupDialog.jsx)、[`RecoverDialog.jsx`](secure-cloud-storage-client/src/renderer/src/components/RecoverDialog.jsx)。
+
+## 核心資料流
+
+### 1. 登入與註冊
+
+1. Client 載入或建立 PRE key pairs 與 blockchain wallet。
+2. `login`/`register` 將 PRE public key 送至 Cloud Server。
+3. Server 產生隨機 challenge，以該 public key 加密後回傳 `{ cipher, spk }`。
+4. **登入**：Client 以 PRE private key 解密並送出 `auth-res`；成功後 session 才綁定 Socket.IO socket。
+5. **註冊**：`auth-res` 驗證成功後仍要完成 Email OTP、DB user/root folder 建立；Client 之後再走一次 login 才取得 session。Server 會非同步嘗試設定鏈上 client role，登入時另以 `ensureClientRole` 補償，該交易不是註冊成功的同步保證。
+6. Client 以相似 challenge 向 TA 證明 key ownership，取得自己的 ABSE search key。
+
+### 2. 加密上傳與鏈上驗證
+
+```mermaid
+sequenceDiagram
+  participant UI as Renderer
+  participant C as Client FileManager
+  participant K as AES / PRE
+  participant S as Cloud Socket.IO
+  participant T as HTTPS / FTPS / SFTP
+  participant U as UploadVerifier
+  participant B as Blockchain
+  participant D as PostgreSQL
+
+  UI->>C: upload(parentFolderId, local files)
+  C->>K: 產生 AES key/IV，PRE 封裝
+  C->>S: upload-file-pre(cipher, spk, parentFolderId)
+  S-->>C: fileId
+  C->>K: AES-256-CBC 串流加密 + SHA-256
+  C->>T: 傳送 ciphertext(fileId)
+  T->>U: finishUpload(name, fileId, userId, size)
+  U->>U: ciphertext MIME sniff + server-side SHA-256
+  C->>B: uploadFile(fileId, client hash, metadata)
+  B-->>U: FileUploaded event
+  U->>U: 比對鏈上 hash 與 server hash
+  U->>B: setFileVerification(success/fail)
+  U->>D: 成功才 INSERT files
+  U-->>C: upload-file-res
+  C-->>UI: refresh list / batch result
+```
+
+若 `blockchain.enabled=false`，Server 會略過鏈上比對並直接寫 DB；但 Client 正常下載路徑仍要求鏈上驗證，因此目前停用模式不是完整可運作的 end-to-end 模式。
+
+### 3. 下載、驗證與浮水印
+
+```mermaid
+sequenceDiagram
+  participant UI as Renderer
+  participant C as Client FileManager
+  participant S as Cloud Server
+  participant B as Blockchain
+  participant K as PRE / AES
+  participant W as WatermarkProcessor
+
+  UI->>C: download(fileId, mode)
+  C->>S: download-file-pre
+  S-->>C: cipher/spk/owner/size/block numbers
+  C->>B: query FileVerified + FileUploaded at recorded blocks
+  opt PDF / PNG / JPEG / DOCX / TXT
+    C->>S: download-file-with-watermark(fileId, mode='watermark' hard-coded)
+    S-->>C: requestId + server-issued watermarkMeta
+  end
+  C->>K: PRE L1/L2 unwrap AES key/IV
+  C->>S: GET encrypted file
+  S-->>C: ciphertext stream
+  par integrity stream
+    C->>C: SHA-256(ciphertext)
+  and decrypt stream
+    C->>K: AES decrypt to output path (watermark flow uses temp)
+  end
+  C->>C: completed hash == on-chain hash; otherwise delete temp
+  opt PDF / PNG / JPEG / DOCX / TXT
+    C->>W: invisible always; visible only in watermark mode
+    C->>S: confirm-watermark-download(success/failure)
+    S->>S: success 才寫 download_logs
+  end
+  C-->>UI: file saved / progress / error notice
+```
+
+### 4. 檔案申請與 PRE 分享
+
+```mermaid
+sequenceDiagram
+  participant R as Requester client
+  participant S as Cloud Server
+  participant O as Owner client
+  participant P as PRE proxy
+  participant F as Encrypted file store
+  participant D as PostgreSQL / Blockchain
+
+  R->>S: request-file(fileId, description)
+  S->>D: request + authorization(not-replied)
+  S-->>O: new-request
+  O->>O: generate rekey(requester public key)
+  O->>S: respond-request(agreed, rekey)
+  S->>P: re-encrypt AES key capsule
+  P-->>S: recipher + new spk
+  S->>F: copy unchanged ciphertext to requester
+  S->>D: new private file record + reencryptFile audit
+  S-->>R: new-response
+```
+
+拒絕時不建立檔案，鏈上授權狀態記為 `rejected`。
+
+### 5. ABSE 搜尋
+
+```mermaid
+sequenceDiagram
+  participant C as Client ABSEManager
+  participant TA as Trusted Authority
+  participant S as Cloud Server
+  participant D as PostgreSQL
+
+  C->>TA: GET /pp
+  C->>TA: PRE challenge auth
+  TA->>S: GET /userId?pk=...
+  S-->>TA: registered userId
+  TA-->>C: search key SK + attribute vector y
+  C->>C: Trapdoor(each tag, max 5)
+  C->>S: search-files {TKs, plaintext tags}
+  S->>S: verify TK/tag binding + ABSE Search
+  S->>D: load CTw/CT/CT* and file metadata
+  S-->>C: partial-search-files + final deduplicated results
+```
+
+ABSE 保護的是搜尋索引與屬性匹配流程；目前 `file_tags`、`file_attrs` 仍以明文存在 PostgreSQL，而且搜尋 request 也包含明文 tags，因此不可把現況描述為「Server 完全不知道關鍵字」。
+
+## Code graph
+
+### Client 核心執行時呼叫圖
+
+```mermaid
+flowchart TB
+  subgraph Renderer["src/renderer"]
+    App["App.jsx"] --> MainView["MainView.jsx"]
+    MainView --> FilesUI["FileTable / dialogs"]
+    MainView --> RequestUI["RequestTable / ReplyTable"]
+    MainView --> AgentUI["AgentPage"]
+    MainView --> DetectUI["WatermarkDetectPage"]
+    DetectUI --> Detector["watermarkDetector.js"]
+  end
+
+  App -.->|"runtime window.electronAPI"| Bridge["preload/index.js + classifier/agent merge"]
+  Bridge -->|"IPC"| Entry["main/index.js"]
+
+  Entry --> Login["LoginManager"]
+  Entry --> File["FileManager"]
+  Entry --> Request["RequestManager"]
+  Entry --> Batch["BatchDownloadManager"]
+  Entry --> DB["DatabaseManager"]
+  Entry --> Classifier["ClassifyService"]
+  Entry --> Agent["AgentService"]
+
+  Login --> Keys["KeyManager / PRE"]
+  Login --> Secret["SecretSharing"]
+  File --> AES["AESModule"]
+  AES --> Keys
+  File --> Chain["BlockchainManager"]
+  File --> ABSE["ABSEManager"]
+  File --> WM["WatermarkProcessor"]
+  File --> Transport["HTTPS / FTPS / SFTP FileProcess"]
+  Request --> Keys
+  Batch --> File
+
+  Classifier --> Extract["TextExtractService"]
+  Classifier --> Llama["LlamaCppClient / Qwen GGUF"]
+  Agent --> Meta["MetadataCollector"]
+  Agent --> Llm["LlmClient"]
+  Llm --> Ollama["OllamaClient"]
+  Llm --> Gemini["GeminiClient"]
+
+  Login --> CloudSocket["Cloud Socket.IO"]
+  File --> CloudSocket
+  Request --> CloudSocket
+  Transport --> CloudHTTP["Cloud file data plane"]
+  Chain --> Contract["Smart contract"]
+  ABSE --> TA["Trusted Authority"]
+  Ollama --> OllamaAPI["本機 Ollama /api/chat"]
+  Gemini --> GeminiAPI["Gemini REST"]
+```
+
+### Cloud Server 與 TA 模組依賴
+
+```mermaid
+flowchart TB
+  Entry["server/index.js"] --> Schema["SchemaInitializer.js"]
+  Entry --> Socket["SocketIO.js"]
+  Entry --> HTTPS["HttpsServer.js"]
+  Entry --> FTPS["FtpsServer.js"]
+  Entry --> SFTP["SftpServer.js"]
+  Entry --> CLI["CLIListener.js"]
+  Entry --> Shutdown["ShutdownHandler.js"]
+
+  Socket --> Auth["Authentication.js"]
+  Socket --> Files["FileManager.js"]
+  Socket --> Requests["RequestManager.js"]
+  Auth --> Sessions["UserLoginInfo / EvictingMap"]
+  Auth --> PRE["CryptoHandler.js"]
+  Auth --> Shares["SecretShareDatabase.js"]
+  Auth --> SMTP["SMTPManager.js"]
+  Files --> ABSE["ABSEManager.js"]
+  Files --> Tracker["WatermarkTracker.js"]
+  Files --> DB["StorageDatabase.js"]
+  Requests --> PRE
+  Requests --> DB
+  HTTPS --> Upload["UploadVerifier.js"]
+  FTPS --> Upload
+  SFTP --> Upload
+  Upload --> DB
+  Upload --> Chain["BlockchainManager.js"]
+  Requests --> Chain
+  Auth --> Chain
+
+  DB --> MainPG[("Main PostgreSQL")]
+  Schema --> MainPG
+  Shares --> SharePG[("Secret-share PostgreSQL")]
+  Schema --> SharePG
+  Upload --> Blob[("Encrypted blob store")]
+
+  subgraph TA["trusted-authority"]
+    TAEntry["index.js"] --> TACore["TrustedAuthority.js"]
+    TAEntry --> TACrypto["CryptoHandler.js"]
+    TAEntry --> TAComm["Communication.js"]
+    TAEntry --> TADB
+    TACore --> TADB["Database.js / TA.db"]
+    TACLI["CLI.js"] --> TADB
+  end
+
+  ABSE -->|"GET /pp"| TAEntry
+  TAComm -->|"GET /userId?pk"| HTTPS
+  Chain --> Contract["Ethereum contract"]
+  SMTP --> Mail["SMTP / MailerSend"]
+```
+
+### 重要檔案索引
+
+#### Client main/preload
+
+| 檔案 | 主要責任 |
+|---|---|
+| [`src/main/index.js`](secure-cloud-storage-client/src/main/index.js) | Composition root、Window/lifecycle、一般 IPC。 |
+| [`GlobalValueManager.js`](secure-cloud-storage-client/src/main/GlobalValueManager.js) | `node-config`、userData paths、session/UI global state 與通知。 |
+| [`MessageManager.js`](secure-cloud-storage-client/src/main/MessageManager.js) | Socket.IO 單例、reconnect 後重新登入。 |
+| [`FileManager.js`](secure-cloud-storage-client/src/main/FileManager.js) | 上下載、CRUD、搜尋、metadata、ABSE 與浮水印 orchestration。 |
+| [`RequestManager.js`](secure-cloud-storage-client/src/main/RequestManager.js) | 檔案申請/回覆、auto allow/deny、rekey。 |
+| [`KeyManager.js`](secure-cloud-storage-client/src/main/KeyManager.js) | PRE/signing key lifecycle、Level-1/2 解密與 rekey。 |
+| [`BlockchainManager.js`](secure-cloud-storage-client/src/main/BlockchainManager.js) | Wallet、合約交易、事件查詢、UUID/uint128 轉換。 |
+| [`ABSEManager.js`](secure-cloud-storage-client/src/main/ABSEManager.js) | MCL 初始化、TA `/pp`/search key、`Enc`/`Trapdoor`。 |
+| [`WatermarkProcessor.js`](secure-cloud-storage-client/src/main/WatermarkProcessor.js) | 五種格式的可視/不可視轉換。 |
+| [`preload/index.js`](secure-cloud-storage-client/src/preload/index.js) | Renderer 可使用的 contextBridge API。 |
+
+#### Cloud Server
+
+| 檔案 | 主要責任 |
+|---|---|
+| [`index.js`](secure-cloud-storage-server/index.js) | 入口、schema 初始化、FTPS listen 與 blockchain diagnosis。 |
+| [`SocketIO.js`](secure-cloud-storage-server/src/SocketIO.js) | 共用 HTTPS server、Socket.IO 與 binder 掛載。 |
+| [`Authentication.js`](secure-cloud-storage-server/src/Authentication.js) | Login/register challenge、OTP、secret recovery。 |
+| [`FileManager.js`](secure-cloud-storage-server/src/FileManager.js) | File/folder/search/watermark Socket.IO handlers。 |
+| [`RequestManager.js`](secure-cloud-storage-server/src/RequestManager.js) | Request lifecycle 與 PRE 分享。 |
+| [`UploadVerifier.js`](secure-cloud-storage-server/src/UploadVerifier.js) | Pending upload、MIME/hash/chain event 驗證與 rollback。 |
+| [`StorageDatabase.js`](secure-cloud-storage-server/src/StorageDatabase.js) | PostgreSQL query layer、PII encryption、tags/attrs/audit log。 |
+| [`SchemaInitializer.js`](secure-cloud-storage-server/src/SchemaInitializer.js) | Idempotent runtime schema 與有限度自動 bootstrap。 |
+| [`WatermarkTracker.js`](secure-cloud-storage-server/src/WatermarkTracker.js) | Server-only tracked UID key、編解碼與 prefix lookup。 |
+| [`Validation.js`](secure-cloud-storage-server/src/Validation.js) | Zod 輸入 schemas。 |
+
+#### Trusted Authority
+
+| 檔案 | 主要責任 |
+|---|---|
+| [`index.js`](trusted-authority/index.js) | TLS server、`GET /pp`、Socket.IO `auth`/`auth-res`。 |
+| [`TrustedAuthority.js`](trusted-authority/src/TrustedAuthority.js) | BLS12-381 ABSE `SetUp`、parameter serialization、`KeyGen`。 |
+| [`Database.js`](trusted-authority/src/Database.js) | SQLite schema、master/public parameters、global/user attributes。 |
+| [`CryptoHandler.js`](trusted-authority/src/CryptoHandler.js) | PRE challenge 產生。 |
+| [`Communication.js`](trusted-authority/src/Communication.js) | 向 Cloud Server `/userId` 驗證 public key 已註冊。 |
+| [`CLI.js`](trusted-authority/CLI.js) | 新增/改名全域屬性、設定使用者屬性。 |
+
+## 資料模型與儲存位置
+
+### Cloud 主 PostgreSQL
+
+真正的 runtime schema 來源是 [`SchemaInitializer.js`](secure-cloud-storage-server/src/SchemaInitializer.js)；[`database.sql`](secure-cloud-storage-server/database.sql) 和 [`sharedb.sql`](secure-cloud-storage-server/sharedb.sql) 是舊式/手動參考，未完整包含目前欄位與 `download_logs`。
+
+| Table | 用途 |
+|---|---|
+| `users` | UUID、PRE public key、blockchain address、加密後 name/email、status、role（`admin`/`user`，預設 `user`）。 |
+| `folders` | Owner、parent folder、permission、名稱。 |
+| `files` | Owner/origin owner、filename、permission、PRE `cipher/spk`、folder、size、description、鏈上 info/verify block number。 |
+| `requests`, `responses` | 存取申請、同意/拒絕與文字回覆。 |
+| `ctw_table`, `ct_table`, `ctstar_table` | ABSE encrypted searchable index components。 |
+| `file_tags`, `file_attrs` | 明文 tag 與 attribute ID。 |
+| `download_logs` | Downloader、owner、mode、可視/不可視 flags、payload hash、時間。 |
+| `agent_conversations`, `agent_messages` | 智慧搜尋對話：每段對話一筆（owner、provider、起訖時間），每則訊息一筆（role、明文 content、命中檔案 ID、`seq` 排序）。 |
+
+檔案密文不放 PostgreSQL，而是存成：
+
+```text
+secure-cloud-storage-server/<uploads>/<owner-user-id>/<file-id>
+```
+
+原始檔名只在 metadata 中；實體 blob 名稱為 file UUID。分享時會把同一密文複製到新 owner 目錄，並換成新的 UUID 與 PRE capsule。
+
+### Secret shares
+
+預設 `secret_share1`、`secret_share2`、`secret_share3` 三個 PostgreSQL DB 各有：
+
+```text
+secret_share(userid, share, retrievable)
+```
+
+讀取時個別 DB 失敗會被容忍；實際復原仍至少需要 Shamir threshold 的 2 份 share。
+
+### Trusted Authority SQLite
+
+`trusted-authority/data/TA.db` 包含：
+
+| Table | 用途 |
+|---|---|
+| `params` | ABSE `alpha`, `beta`, `g1`, `g2`, `eggalpha`, `h`。 |
+| `array_params` | 屬性名稱、秘密 scalar `s`、公開 `h_i` 與保留 `EOF` slot。 |
+| `user_attr` | user UUID 與 attribute ID 的多對多映射。 |
+
+首次 setup 的預設屬性為「機密、極機密、絕對機密」，其餘 slot 為 `None`；數量由 `ATTR_NUM` 決定（預設 32），另有一個系統保留位置。`TA.db` 含 master secret，必須視為高敏感資產並持久化備份。
+
+### Client 本機資料
+
+Electron userData 主要包含：
+
+- `user.keys`：PRE encryption/signing private/public keys。
+- `wallet.key`：blockchain wallet private key。
+- `database.db`：目前主要為相容用的 SQLite。
+- `config/local.yaml`：使用者/instance 覆寫設定與部分 UI 狀態。
+- Client logs。
+
+Linux 預設約在 `~/.config/client-side`，Windows 約在 `%APPDATA%/client-side`；macOS 由 Electron `app.getPath('userData')` 決定。不要把這些 runtime secrets 提交到版本控制。
+
+### 鏈上資料
+
+Client 上傳呼叫會包含 file UUID、密文 hash 與 filename metadata；Server 另寫 verification、client status 與 authorization/re-encryption 紀錄。鏈上資料通常不可刪除，部署前應確認 filename/metadata 的隱私需求。
+
+## 對外介面
+
+### 預設 Port
+
+| Service | Port | 說明 |
+|---|---:|---|
+| Cloud HTTPS + Socket.IO | `3001` | 同一 TLS server。 |
+| Cloud SFTP | `7001` | SSH host key：`ssh/id_ed25519`。 |
+| Cloud FTP/explicit FTPS control | `7002` | Passive data port 固定 `7000`。 |
+| Cloud FTP passive data | `7000` | 部署時需一併開放並設定正確 public address。 |
+| Trusted Authority HTTPS + Socket.IO | `2999` | `/pp` 與 TA auth。 |
+| PostgreSQL | `5432` | 預設值，可由設定覆寫。 |
+
+### Cloud HTTPS routes
+
+| Method/path | 驗證 | 用途 |
+|---|---|---|
+| `POST /upload` | `socketid` + `fileid` headers | Multipart 上傳密文；目前 HTTPS 上限為 8,000,000 bytes。 |
+| `GET /download` | `socketid` + `fileid` headers | 僅下載目前登入者擁有的密文。 |
+| `POST /uploadDb` | `socketid` | 上傳 Client 加密 SQLite backup；共用相同 Multer instance，因此也是 8,000,000 bytes 上限。 |
+| `GET /downloadDb` | `socketid` | 下載 Client 加密 SQLite backup。 |
+| `GET /userId?pk=...` | 無登入驗證 | TA 以 PRE public key 查 Cloud user UUID。 |
+
+### 主要 Socket.IO event groups
+
+| 領域 | Client → Server | Server → Client / callback |
+|---|---|---|
+| Auth | `login`, `register`, `auth-res`, `email-auth-res`, `secret-share`, `secret-recover` | challenge、user info（含 `role`）、shares/error。 |
+| Files | `upload-file-pre`, `download-file-pre`, `delete-file`, `get-file-list`, `add-folder`, `delete-folder`, `get-all-folders`, `move-file`, `update-file-desc-perm` | `upload-file-res`、lists/result。 |
+| Search | `search-files` | `partial-search-files`、final result。 |
+| Requests | `request-file`, `delete-request`, `respond-request`, `get-request-list`, `get-requested-list` | `new-request`, `new-response`、lists/result。 |
+| Watermark | `download-file-with-watermark`, `confirm-watermark-download`, `decode-watermark-uid`（admin） | request/meta、commit result、identity matches。 |
+| Agent log / Admin | `agent-log`, `agent-my-history`, `admin-list-users`, `admin-export-conversations`, `admin-user-download-logs` | ok/conversations、users、export、logs；`admin-*` 需 `users.role = admin`。 |
+
+TA 另提供 `GET /pp`，以及 Socket.IO `auth` → `auth-res` challenge flow。
+
+## 設定與本機啟動
+
+### 先決條件
+
+- 建議 Node.js 22 LTS。專案沒有宣告 `engines`；部分 lockfile dependencies 至少要求 Node 20.12，TA Docker image 使用 Node 22。
+- npm。
+- 可連線的 PostgreSQL。
+- Ethereum 相容 JSON-RPC、已部署且 ABI 相符的 storage contract、Server 與各 Client wallet。
+- Cloud Server 與 TA 的 TLS key/certificate。
+- 若使用 SFTP，需要 Server SSH Ed25519 host key。
+- Production 註冊/復原需要 SMTP 或 MailerSend。
+- 本機分類需要另外配置 Qwen GGUF 模型。
+
+### 1. 安裝 dependencies
+
+```bash
+cd trusted-authority
+npm install
+
+cd ../secure-cloud-storage-server
+npm install
+
+cd ../secure-cloud-storage-client
+npm install
+```
+
+### 2. Trusted Authority
+
+建立 `trusted-authority/data/`，放入 TLS key/cert 和 `data/.env`：
+
+```dotenv
+SERVER_PORT=2999
+KEY_PATH=data/tls.key
+CERT_PATH=data/tls.crt
+CLOUD_SERVER_URL=localhost:3001
+ATTR_NUM=32
+```
+
+`TA.db` 會在首次啟動建立。若已有環境，務必掛載/保留原 DB；重新建立 TA master parameters 會讓舊 ABSE index/search key 失去相容性。
+
+TA 不簽發一般 X.509 憑證；`data/tls.key` / `data/tls.crt` 只用來保護 TA 自己的 HTTPS/Socket.IO listener。
+
+啟動：
+
+```bash
+cd trusted-authority
+node index.js
+```
+
+管理屬性：
+
+```bash
+node CLI.js
+```
+
+### 3. Cloud Server
+
+預設設定在 [`config/default.yaml`](secure-cloud-storage-server/config/default.yaml)。建立 `config/local.yaml` 覆寫至少下列環境相關值：
+
+```yaml
+database:
+  user: your_user
+  host: localhost
+  database: your_main_database
+  password: your_password
+  port: 5432
+  ssl:
+    rejectUnauthorized: false # 僅限本機/受控環境；production 應驗證 CA
+  secretShare:
+    - database: secret_share1
+    - database: secret_share2
+    - database: secret_share3
+
+blockchain:
+  jsonRpcUrl: https://your-rpc
+  contractAddr: "0x..."
+
+trustedAuthority:
+  url: localhost:2999
+
+smtp:
+  enabled: true
+  host: your-smtp-host
+  user: your-user
+  pass: your-password
+  from: your-sender@example.com
+
+admin:
+  emails: # 啟動與註冊時自動設為管理員；也可直接修改 users.role
+    - admin@example.com
+```
+
+並提供以下 runtime files/directories：
+
+```text
+certs/tls.crt
+certs/tls.key
+certs/watermark.key        # 首次可自動建立，之後務必備份
+ssh/id_ed25519
+blockchain/wallet.key      # 目前啟動前即必須存在
+blockchain/abi.json
+uploads/
+```
+
+PostgreSQL server 必須先運行。`SchemaInitializer` 會嘗試建立 schema；缺 role/database 時只會用少數常見 superuser credentials 嘗試 bootstrap，失敗時依 log 提示手動建立。生產部署建議由 migration/provisioning 明確建立 DB 與最小權限角色。
+
+啟動：
+
+```bash
+cd secure-cloud-storage-server
+npm start
+```
+
+管理 CLI：
+
+```bash
+./manage.sh
+```
+
+### 4. Electron Client
+
+Client 預設設定在 [`config/default.yaml`](secure-cloud-storage-client/config/default.yaml)，可用 `config/local.yaml` 或 Electron userData 下的 `config/local.yaml` 覆寫 Server protocol/host、chain RPC/contract、wallet filename 與 TA URL。
+
+目前 repo 內已有 [`config/local.yaml`](secure-cloud-storage-client/config/local.yaml)，它會把預設 HTTPS 改為 SFTP，並覆寫 blockchain endpoint/contract。執行 `npm run dev` 前請先審核、修改或移除這個環境專用 override；不要假設程式會使用 `default.yaml` 的 localhost HTTPS 設定。
+
+```bash
+cd secure-cloud-storage-client
+npm run dev
+```
+
+一鍵啟動：repo 根目錄的 `Makefile` 依序啟動 TA → Server → Client（PostgreSQL 需先自行啟動）：
+
+```bash
+make run        # 啟動三個服務，log 與 pid 在 .run/
+make stop       # 反序關閉
+make status     # 查看狀態
+make run-test   # 另開一個測試用 Client（獨立 profile，可註冊第二個帳號）
+make stop-test  # 關閉測試用 Client
+make reset-test # 刪除測試 profile 的本機資料（金鑰、錢包、設定）
+```
+
+同一台機器要同時跑兩個帳號（例如管理員與一般使用者）時，用 `CLIENT_PROFILE` 讓 Client 使用獨立的 Electron userData（keys、wallet、config、SQLite 備份、logs 全部分開，等同另一台裝置）；`make run-test` 就是 `CLIENT_PROFILE=test npm run dev`：
+
+```bash
+CLIENT_PROFILE=test npm run dev   # userData → ~/Library/Application Support/client-side-test
+```
+
+舊的 `NODE_APP_INSTANCE=2` + `local-2.yaml` 作法只隔離 config 指到的 keys/wallet 檔名，SQLite 備份與 session 仍共用，不建議再用。
+
+Client 打包：
+
+```bash
+npm run build:win
+npm run build:mac
+npm run build:linux
+```
+
+建議啟動順序：**PostgreSQL → Trusted Authority → Cloud Server → Electron Client**。Server 的部分模組在 ESM import 階段就開始監聽或抓 TA `/pp`，目前不是嚴格等 schema ready 才開放所有 listener；部署時應以 process supervisor/health check 控制流量。
+
+### Docker 備註
+
+- Cloud Server image 只複製 source、entry、CLI 與 packages；`config`、TLS、SSH key、ABI、wallet、uploads 均須掛載/注入。
+- TA image 不包含 `data/`；需掛載 `.env`、TLS 與持久化 `TA.db`。
+- 目前 Dockerfiles 沒有 healthcheck，也沒有 compose/自動建立 chain/PostgreSQL。
+
+## AI 功能設定與資料邊界
+
+### 本機 Qwen 分類
+
+預期模型位置：
+
+```text
+secure-cloud-storage-client/resources/models/Qwen3.5-4B-q4_k_m.gguf
+secure-cloud-storage-client/resources/models/Qwen3.5-9B-q4_k_m.gguf
+```
+
+- `fast`：4B Q4_K_M。
+- `medium`：9B Q4_K_M。
+- `LLAMA_MODEL_PATH` 可覆寫模型路徑。
+- `CLASSIFIER_THRESHOLD` 可覆寫預設門檻 `0.55`。
+- 文字抽取支援 TXT/TEXT/MD/MARKDOWN/PDF/DOCX，單檔抽取上限 30 MiB、20 秒、最多保留約 200k characters；沒有 OCR，掃描 PDF 多半只能依 filename 分類。
+- 每次 inference 最多組合 16 個檔案、約 3,000 characters；大批次會分組推論，再對各 label 取最高分，將合併後的同一組 labels 作為整批建議。
+- 分類流程本身不會把明文或抽取文字送往 Gemini/Cloud Server；同時進行的正常上傳仍會把 ciphertext 與使用者確認後的 metadata 傳到 Cloud Server。
+
+模型檔很大且未納入 Git，建立 installer 前必須自行放入上述目錄。目前 [`package.json`](secure-cloud-storage-client/package.json) 的 `build.extraResources` 已設定複製 `resources/models/*.gguf` 到 `process.resourcesPath/models`，`asarUnpack` 也涵蓋 `node-llama-cpp`；仍應在每個目標 OS 實際驗證 native runtime 與模型載入。
+
+### 智慧搜尋 Agent（本機 Ollama 預設 / Gemini 可選）
+
+Provider 由 client `config` 的 `agent.provider` 決定（env `AGENT_PROVIDER` 可覆寫）：
+
+```yaml
+agent:
+  provider: ollama # ollama（本地，不外送資料）| gemini
+  ollama:
+    url: 'http://localhost:11434'
+    model: '' # 留空自動選用已安裝模型（qwen 優先）
+    numCtx: 8192
+```
+
+- `ollama`（預設）：走本機 Ollama `/api/chat`（`OLLAMA_URL`/`OLLAMA_MODEL` env 可覆寫），關閉 thinking 輸出；查詢、對話與 metadata 都不離開本機，因此可搜尋目前清單內全部（含私人/不公開）檔案。Ollama 未啟動或呼叫失敗時，Agent 退回本機 keyword search。
+- `gemini`：只搜尋 `perm===1` 的公開 metadata，且查詢/對話/結果 metadata 會送往 Gemini API。
+
+#### Gemini provider 的 key 設定
+
+開發用 key 設定範例：
+
+```text
+secure-cloud-storage-client/src/main/config/agentApiKeys.example.json
+```
+
+複製為未提交的 `agentApiKeys.json` 後填入 key。Agent 不傳檔案內容，但使用 Gemini provider 時會傳送：
+
+- 使用者 query 與最近對話。
+- 目前已載入資料夾中，依 Renderer 傳入 `perm` 通過 permission `1` gate 的 metadata。
+- 本機 filter/rank 後最多 20 筆 metadata 供摘要。
+
+Production code 固定到 `process.resourcesPath/agentApiKeys.json` 讀 key，但目前 `build.extraResources` 沒有包含該檔。應改用安全的 secret injection 或在部署階段明確提供，且不可把 API key 提交到 repo。
+
+## 安全模型與重要資產
+
+### 系統實際保護的內容
+
+- **檔案內容機密性**：檔案明文與 AES key/IV 的解封裝在 Client；Cloud Server 保存 ciphertext 與 PRE capsule。
+- **密文完整性**：Client/Server 以 SHA-256 與鏈上 event 核對。AES-CBC 本身不是 AEAD，完整性依賴這條鏈上驗證路徑。
+- **分享**：Server 使用 PRE rekey 轉換 capsule，不解開檔案內容。
+- **搜尋授權**：TA-issued ABSE search key 控制 encrypted index matching；但 plaintext tags/attrs/filename/description 仍對 Server 可見。
+- **下載追蹤**：Client 嵌入 Server keyed tracked UID；Server 以 HMAC-derived IV + AES-256-CBC 編碼並在解碼後重新驗證 IV。
+
+### 必須備份且限制權限的資產
+
+| 資產 | 遺失/外洩影響 |
+|---|---|
+| Client `user.keys` | 遺失會無法解開 PRE capsule；外洩可能讓攻擊者取得檔案解密能力。 |
+| Client `wallet.key` | 失去鏈上身分/交易能力；外洩可冒用 wallet。 |
+| Server `blockchain/wallet.key` | Server 鏈上角色、PII encryption material 受影響；更換後既有 PII 可能無法解密。 |
+| Server `certs/watermark.key` | 遺失後歷史 tracked UID 無法解碼；外洩可破壞追蹤可信度。 |
+| TA `data/TA.db` | 含 ABSE master secrets；遺失會破壞舊 index/key 相容性，外洩會破壞搜尋授權模型。 |
+| TLS/SSH private keys | 服務身分與傳輸通道安全。 |
+| PostgreSQL/secret-share DBs | Metadata、PII ciphertext、requests、attributes、稽核與 recovery shares。 |
+
+## 已知限制與安全注意事項
+
+以下是目前程式碼可直接確認的行為，正式部署前應優先處理：
+
+1. **目前 TLS/Electron 邊界偏向本機開發。** Client 忽略 certificate errors，Client/Server/TA 多處關閉 outbound TLS certificate verification，Socket.IO CORS 為 `*`，Electron `sandbox:false`；preload 還暴露通用 `window.electron.ipcRenderer`，而不只白名單業務 API。不應原樣暴露到 production network。
+2. **區塊鏈 disabled mode 不完整。** Server 上傳可直接接受，但 Client 下載仍把缺少鏈上 verification/info 視為失敗；Server PRE 分享也無條件使用 transaction receipt。
+3. **本機 private keys 是 filesystem plaintext。** PRE keys 與 wallet key 沒有 OS keychain/secure enclave 保護；應至少收緊檔案權限並規劃硬體/系統 keystore。
+4. **檔案 crypto 與 backup/recovery crypto 的性質不同。** 檔案 AES key/IV 來自隨機 PRE message，並另以鏈上 hash 驗 ciphertext；但 secret sharing 與 SQLite backup 對同一輸入以 HKDF（空 salt/info）導出可重現 key/IV，再使用無 authentication tag 的 AES-CBC。使用者輸入的額外「密碼」也沒有 PBKDF2/scrypt/Argon2 stretching，低 entropy 值可被離線猜測。Server PII 雖用 AES-256-GCM，name/email 又共用固定衍生 IV，GCM nonce reuse 必須修正。
+5. **ABSE 不隱藏全部 metadata。** Tags、attribute IDs、filename、description 仍在 Server DB 明文，搜尋 request 也帶明文 tags。
+6. **OTP development mode。** `smtp.enabled=false` 時 Server 不比對 OTP；註冊 OTP 的起始時間目前沒有正確設定，且沒有嘗試次數/重送 rate limit。Production 必須修正並啟用可信郵件服務。
+7. **部分 Server ownership checks 不完整。** Folder add/delete 與 move-file 路徑沒有一致檢查所有 target/file owner；upload token 也未綁定建立它的 user/socket。這些屬於 production blocker。
+8. **`GET /userId` 未驗證呼叫者。** 它是 TA 的內部查詢接口，應以 mTLS、private network、service auth 或 gateway ACL 限制。
+9. **（已處理）浮水印身分解碼現在限管理員。** `decode-watermark-uid` 與所有 `admin-*` 事件由 Server `checkAdmin` 把關（`users.role` 於登入時讀入）；角色只有 `admin`/`user` 兩層，變更角色需重新登入才生效。
+10. **「原檔」不一定 byte-identical，且 audit mode 目前標錯。** 支援的五種格式在原檔模式仍會加入不可視標記；Client 對 Server 的 watermark request 又把 mode 固定送成 `watermark`，所以這些原檔下載在 `download_logs.mode` 也會被記成 watermark。JPEG metadata 可被重編碼移除、TXT zero-width chars 可被 editor 清除、圖片可視偵測沒有 OCR；PDF/Jimp 路徑會把非 ASCII 自訂 note 換成 `?`。
+11. **FTPS 修正前不可用。** 現行登入路徑把字串 `userId` 當成物件讀取，會在組 storage path 時丟錯並拒絕登入；另外 passive URL 格式有問題且 Server 不強制 TLS。SFTP 的 pre-upload token check 也不完整。HTTPS 是目前最清楚的資料面，但另有 8,000,000 bytes 上限；三種 protocol 都應補 integration tests。
+12. **搜尋、lists 與 logs 沒有 pagination/quota。** 大量 files/users/requests 或 ABSE index 會一次載入/計算，Server 也沒有 per-user storage quota。
+13. **智慧 Agent scope 與 authorization gate 有限。** 它只搜尋 Client 當下已載入的 current folder，不是整個 Cloud；main 僅信任 Renderer 傳入 record 的 `perm`，沒有向 Server 重新取得 authoritative snapshot。Renderer 被入侵時可偽造 `perm=1` 並經既有 `agentQuery` 送出 private metadata（預設 Ollama provider 下資料留在本機，影響較小；Gemini provider 下 trust boundary 仍包含 query/history 與結果 metadata）。
+14. **Client packaging 仍有 resource 缺口。** Qwen models 與 `node-llama-cpp` 已在 `package.json` 設定 extraResources/asarUnpack，但 weights 本身未納入 Git，仍需逐平台驗證；Gemini `agentApiKeys.json` 沒有打包規則。更根本地，`build.files` 目前只有 `out/**` 與 `package.json`，未包含 runtime `config/default.yaml`，乾淨安裝可能沒有完整 Client 預設設定。
+15. **TA attribute 更新不會主動推送，部分錯誤路徑也有 bug。** Client/Server cache `/pp` 與 search key；CLI 改屬性/名稱後應重啟或重新初始化。TA 的非 `null y` 相容路徑錯把 array length 當函式；challenge 不符時會呼叫未定義的 `addFailure`，HTTP error middleware 也只設 status 而未結束 response。
+16. **Server/Client 啟動與 Session 有技術債。** Server 部分 listeners 在 schema ready 前開始服務，「idle timeout」實際較像固定 session TTL，使用中不會自動延長；Client 啟動時也沒有 await `initKeys()` 與 `abseManager.init()`，首次建 key 或 TA 較慢時可能先進入 login/ready flow。
+17. **（部分處理）稽核 log 有了管理員查詢入口。** 管理員可在浮水印追蹤頁看到解出使用者的 `download_logs`（`admin-user-download-logs`）；仍沒有依檔案/時間區間查詢的通用介面與 CLI。
+18. **尚無有效自動化測試。** 三個 package 雖有或提到 test script，但 repo 未找到實際測試檔；Server 缺 Jest dependency，TA `npm test` 固定失敗。安全/傳輸/復原流程尤其需要 end-to-end tests。
+19. **存在 legacy/inert code paths。** 例如 Client 舊 download methods、本機 tag/attr SQLite no-op、未綁定的 `get-public-files`/部分 IPC、舊 classifier helper；維護時應以目前 UI → preload → main handler 的可達路徑為準。
+20. **註冊錯誤可能被誤報為成功。** `registerProcess()` 在 DB/root-folder 建立失敗後會 rollback，但 catch 沒有重新拋出，上層仍可能回傳 `{ userId }`。
+21. **Blockchain attribution/nonce 仍有缺口。** Upload verifier 尚未確認 `FileUploaded.uploader` 等於 pending user/address；Server write transactions 也沒有 nonce queue，並發交易可能取得相同 confirmed nonce。
+22. **下載稽核是 best-effort，且欄位尚未完整串接。** Client 落盤後以 fire-and-forget confirm；socket 中斷、ack 未處理或 DB write 失敗時，下載成功也可能沒有 log，並非 exactly-once 保證。`download_logs.requestid` 目前未從 pending confirm 寫入，通常為 `NULL`；DB timestamp 是 confirm/commit 時間，不是最初 watermark metadata 的 `ts`。
+23. **PostgreSQL SSL fallback 只作用在 schema bootstrap。** `SchemaInitializer` 可讓臨時 `Client` 退回 `ssl:false`，但不會更新先前已建立的 main/secret-share Pools；runtime queries 仍可能失敗。
+24. **Server build/Docker 不是自足成品。** 現行 `build.js` 對 top-level await/native modules 的 bundle 設定不完整，Docker image 也依賴外部 runtime mounts。
+25. **Client upload queue 可能永久卡住。** Hash promise reject 只顯示通知而未讓 coordinator 完成/失敗，serialized blockchain queue 會停在該 item；部分 transport/write failure 也可能留下 temp ciphertext。
+26. **Session/登入設定與清理有多處小 bug。** `ConfigManager` 讀取 `login.failedBlockTimeMin` 的那行有 typo（誤寫成 `idleTimeofailedBlockTimeMinutMin`），設定覆寫永遠不生效、固定使用預設 15 分鐘；session TTL 到期處理把 `value.socket.id`（字串）傳給預期收 socket 物件的 `userLogout`，`socketToUserIdMap` 清理實為 no-op，只剩 disconnect event 會清；`checkLoggedIn` 的帳號狀態 DB 檢查是 fire-and-forget，被停用帳號的請求仍會先執行一次。
+27. **Secret-share 重新備份救不回 `retrievable=false` 的 share。** `secret_share` upsert 在 conflict update 時不會重設 `retrievable`，先前被標記不可取的 share 在使用者重新備份後仍維持不可取。
+28. **Server `getFileInfo` 以 `events.at(1)` 取鏈上事件。** 只有一筆 `FileUploaded` event 時會直接 TypeError；意圖應是 `at(-1)` 或 `[0]`，需修正並確認多事件時的選取語意。
+29. **Socket.IO `maxHttpBufferSize` 設錯位置而無效。** `1e8` 被放在 Node HTTPS server options，不是 Socket.IO `Server` options；Socket.IO 實際以 1 MB 預設值運作，較大的 search/upload-pre payload 會被靜默擋下。
+30. **SFTP 缺 pending upload entry 時仍會完成上傳。** SFTP `OPEN` 對 `hasUpload` 失敗只記 warning、不中止，`CLOSE` 仍呼叫 `finishUpload` 並 spread `undefined` 的 map entry；blockchain disabled 模式下會寫入 cipher/spk 為 null 的檔案列。
+31. **TLS 驗證是在 module import 階段被 process-wide 關閉。** Server/Client 的 `ABSEManager` 與 TA 的 `Communication` 都在 top-level 設 `NODE_TLS_REJECT_UNAUTHORIZED='0'`，影響整個 process 的所有 outbound TLS，不只 TA 連線；恢復驗證（見第 1 條）時須一併移除這些設定點。
+32. **Server `config/local.yaml` 在工作樹中含疑似真實憑證。** 包含 SMTP app password、資料庫密碼與 RPC endpoint；應立即改密、改用環境變數/secret 注入，並確認未被提交進版本控制歷史。
+33. **Client 傳輸層有兩個無效/暫時性設定。** `change-protocol` IPC 只改 `process.env.FILE_PROTOCOL`，但傳輸程式讀的是 `GlobalValueManager.serverConfig.protocol`，切換完全 inert；`MessageManager` 以 `upgrade: false` 把 Socket.IO 鎖死在 long-polling（註解標為暫時 workaround），應確認 production 是否要恢復 WebSocket upgrade。
+34. **Gemini API key 以 URL query string 傳送。** `GeminiClient` 以 `?key=` 帶 key，容易落入 log/proxy 紀錄；應改用 `x-goog-api-key` header。
+35. **智慧搜尋對話紀錄以明文存於主 DB，且管理員可匯出所有人的紀錄。** 這是設計上的稽核需求（`agent-log` 為 Client 主動上報，Server 無法驗證內容真偽），但代表主 DB 外洩會連同對話內容外洩；對話內容含檔名/描述等 metadata，不含檔案內容。
+
+## 建議後續工作優先順序
+
+1. 修正 ownership/upload-token authorization、OTP、PII GCM nonce reuse、watermark decode role 與 `/userId` service auth。
+2. 以可信 CA/mTLS 恢復 certificate verification，限制 CORS，啟用 Electron sandbox 並檢查所有 IPC payload/sender。
+3. 統一 production transport；修正 FTPS/SFTP 後加入大檔、斷線、重試、並行與 path traversal tests。
+4. 決定 blockchain 是否為強制依賴；若允許 disabled mode，補齊 download/share 的非鏈路徑。
+5. 將 DB 版本管理改為正式 migrations，並讓 listener 在 schema/TA/chain readiness 完成後才接收流量。
+6. 補 unit/integration/E2E tests、pagination/quota、audit-log 查詢與 deployment health checks。
+7. 建立可重現 Client packaging 流程，安全注入 Gemini key，正確打包或另行下載 Qwen models。
+
+## 子專案既有文件
+
+- [Client README](secure-cloud-storage-client/README.md)
+- [Cloud Server README](secure-cloud-storage-server/README.md)
+- [Trusted Authority README](trusted-authority/README.md)
+
+這些文件保留了各子專案的原始啟動筆記；完整架構、實際功能與目前限制以本文件為主。

@@ -140,6 +140,22 @@ export const DownloadWithWatermarkRequestSchema = z.object({
     .nullable()
 })
 
+/**
+ * Second phase of the watermark-download flow: the client tells us whether
+ * the file actually landed on disk after applying the watermark, so we know
+ * whether the matching download_log entry should be committed or rolled back.
+ *
+ * `success === false` is an explicit failure signal (encryption/write/etc).
+ * If neither commit nor cancel arrives, the server-side TTL sweep will drop
+ * the pending request and the log entry simply never materializes — which is
+ * the right answer when we have no evidence the download succeeded.
+ */
+export const ConfirmWatermarkDownloadRequestSchema = z.object({
+  requestId: z.uuidv4(),
+  success: z.boolean(),
+  errorMsg: z.string().max(500).optional()
+})
+
 // RequestManager.js
 export const ReqeustFileRequestSchema = z.object({
   fileId: FileIdSchema,
@@ -159,3 +175,21 @@ export const RespondRequestRequestSchema = z.object({
 
 // HttpsServer.js
 export const SocketIDSchema = z.string()
+
+// AgentLogManager.js
+export const AgentLogRequestSchema = z.object({
+  conversationId: z.uuidv4(),
+  provider: z.string().max(32).optional(),
+  userMessage: z.string().min(1).max(20000),
+  assistantMessage: z.string().max(20000),
+  matchedFileIds: z.array(FileIdSchema).max(100).optional()
+})
+
+export const AgentHistoryRequestSchema = z.object({
+  limit: z.number().int().min(1).max(50).optional()
+})
+
+// AdminManager.js
+export const AdminUserIdRequestSchema = z.object({
+  userId: z.uuidv4()
+})

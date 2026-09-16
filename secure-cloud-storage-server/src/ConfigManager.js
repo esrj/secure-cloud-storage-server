@@ -23,7 +23,8 @@ class ConfigManager {
   settings = {
     uploadExpireTimeMin: 10,
     emailAuthExpireTimeMin: 5,
-    emailAuthLength: 6
+    emailAuthLength: 6,
+    agentLogMaxChars: 8000
   }
   dbPoolConfig = {
     user: 'postgres',
@@ -54,6 +55,9 @@ class ConfigManager {
   }
   trustedAuthority = {
     url: ''
+  }
+  admin = {
+    emails: []
   }
   smtp = {
     host: '',
@@ -92,7 +96,13 @@ class ConfigManager {
       this.dbPoolConfig.connectionTimeoutMillis = config.get(
         'database.pool.connectionTimeoutMillis'
       )
-      this.dbPoolConfig.ssl.rejectUnauthorized = config.get('database.ssl.rejectUnauthorized')
+      // ssl can be either a boolean (false = no SSL) or an object ({ rejectUnauthorized })
+      const rawSsl = config.get('database.ssl')
+      if (typeof rawSsl === 'boolean') {
+        this.dbPoolConfig.ssl = rawSsl
+      } else {
+        this.dbPoolConfig.ssl = { rejectUnauthorized: rawSsl.rejectUnauthorized ?? true }
+      }
 
       this.secretShareDbConfigs = []
       const secretShareInfo = config.get('database.secretShare')
@@ -106,9 +116,7 @@ class ConfigManager {
           max: this.dbPoolConfig.max,
           idleTimeoutMillis: this.dbPoolConfig.idleTimeoutMillis,
           connectionTimeoutMillis: this.dbPoolConfig.connectionTimeoutMillis,
-          ssl: {
-            rejectUnauthorized: this.dbPoolConfig.ssl.rejectUnauthorized
-          }
+          ssl: this.dbPoolConfig.ssl
         })
       }
 
@@ -152,6 +160,15 @@ class ConfigManager {
         config.get('settings.emailAuthExpireTimeMin')
       )
       this.settings.emailAuthLength = Number.parseInt(config.get('settings.emailAuthLength'))
+      this.settings.agentLogMaxChars = config.has('settings.agentLogMaxChars')
+        ? Number.parseInt(config.get('settings.agentLogMaxChars'))
+        : 8000
+
+      // Admin bootstrap list: these emails become admins at startup / registration
+      const adminEmails = config.has('admin.emails') ? config.get('admin.emails') : []
+      this.admin.emails = Array.isArray(adminEmails)
+        ? adminEmails.filter((e) => typeof e === 'string' && e.trim().length > 0)
+        : []
     } catch (error) {
       logger.error(error)
     }

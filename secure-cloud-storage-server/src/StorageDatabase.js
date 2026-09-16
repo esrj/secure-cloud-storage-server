@@ -59,6 +59,11 @@ export const userStatusType = Object.freeze({
   deleted: 'deleted'
 })
 
+export const userRoleType = Object.freeze({
+  admin: 'admin',
+  user: 'user'
+})
+
 /**
  * Retrieves a user from the database by their public key.
  * @param {string} pk - The public key of the user.
@@ -146,13 +151,19 @@ export const deleteUserById = async (id) => {
  * @param {string} email The email of the user.
  * @returns {Promise<{id: string, info: import('pg').QueryResult}>} A promise that resolves to an object containing the new user's UUID and the query result object.
  */
-export const AddUserAndGetId = async (pk, blockchainAddress, name, email) => {
+export const AddUserAndGetId = async (
+  pk,
+  blockchainAddress,
+  name,
+  email,
+  role = userRoleType.user
+) => {
   const id = randomUUID().toString()
   const encryptedName = await encryptWithAES(name, key, iv)
   const encryptedEmail = await encryptWithAES(email, key, iv)
   const info = await pool.query(
-    'INSERT INTO users (id, pk, address, name, email, status) VALUES ($1, $2, $3, $4, $5, $6)',
-    [id, pk, blockchainAddress, encryptedName, encryptedEmail, userStatusType.activate]
+    'INSERT INTO users (id, pk, address, name, email, status, role) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+    [id, pk, blockchainAddress, encryptedName, encryptedEmail, userStatusType.activate, role]
   )
   return { id, info }
 }
@@ -815,24 +826,7 @@ export const deleteCtStar = async (fileId) => {
 // ──────────────────────────────────────────────────────
 // File tags & attrs  (migrated from client-side SQLite)
 // ──────────────────────────────────────────────────────
-
-// Auto-create tables on startup so existing deployments need no manual migration
-pool
-  .query(
-    `CREATE TABLE IF NOT EXISTS file_tags (
-      fileid TEXT NOT NULL,
-      tag    TEXT NOT NULL,
-      PRIMARY KEY (fileid, tag),
-      FOREIGN KEY (fileid) REFERENCES files(id) ON DELETE CASCADE
-    );
-    CREATE TABLE IF NOT EXISTS file_attrs (
-      fileid TEXT    NOT NULL,
-      attrid INTEGER NOT NULL,
-      PRIMARY KEY (fileid, attrid),
-      FOREIGN KEY (fileid) REFERENCES files(id) ON DELETE CASCADE
-    );`
-  )
-  .catch((err) => logger.error('file_tags/file_attrs table init error:', err))
+// Table creation is handled by SchemaInitializer.js at startup.
 
 /**
  * Replace all tags for a file.
@@ -905,24 +899,7 @@ export const getAttrsForFileIds = async (fileIds) => {
 // ──────────────────────────────────────────────────────
 // Download logs
 // ──────────────────────────────────────────────────────
-
-// Create download_logs table if it doesn't exist yet
-pool
-  .query(
-    `CREATE TABLE IF NOT EXISTS download_logs (
-      id TEXT PRIMARY KEY NOT NULL,
-      fileid TEXT NOT NULL,
-      downloaderuserid TEXT NOT NULL,
-      ownerid TEXT,
-      mode TEXT NOT NULL,
-      watermarkvisible BOOLEAN DEFAULT FALSE,
-      watermarkinvisible BOOLEAN DEFAULT FALSE,
-      watermarkpayloadhash TEXT,
-      requestid TEXT,
-      timestamp TIMESTAMPTZ DEFAULT NOW()
-    )`
-  )
-  .catch((err) => logger.error('download_logs table init error:', err))
+// Table creation is handled by SchemaInitializer.js at startup.
 
 /**
  * Insert a download log entry.
@@ -955,6 +932,129 @@ export const addDownloadLog = async ({
       requestId
     ]
   )
+}
+
+
+//- Roles (admin / user)
+/**
+ * Updates the role of a user by their ID.
+ * @param {string} id - The UUID of the user.
+ * @param {string} role - One of userRoleType.
+ */
+export const updateUserRoleById = async (id, role) => {
+  if (!Object.values(userRoleType).includes(role)) {
+    throw new Error('Invalid role')
+  }
+  return await pool.query('UPDATE users SET role = $1 WHERE id = $2', [role, id])
+}
+
+/**
+ * Promote every user whose email is listed to admin (idempotent, never demotes).
+ * Emails are stored AES-encrypted with a deterministic IV, so candidates are
+ * encrypted and compared as ciphertext. The exact string and its lower-cased
+ * form are both tried because registration stores the email as typed.
+ * @param {string[]} emails
+ * @returns {Promise<number>} number of users promoted by this call
+ */
+export const ensureAdminRoles = async (emails = []) => {
+  let promoted = 0
+  for (const raw of emails) {
+    const trimmed = String(raw).trim()
+    if (!trimmed) continue
+    const variants = [...new Set([trimmed, trimmed.toLowerCase()])]
+    for (const variant of variants) {
+      const encryptedEmail = await encryptWithAES(variant, key, iv)
+      const res = await pool.query('UPDATE users SET role = $1 WHERE email = $2 AND role <> $1', [
+        userRoleType.admin,
+        encryptedEmail
+      ])
+      promoted += res.rowCount
+    }
+  }
+  if (promoted > 0) logger.info(`[Roles] Promoted ${promoted} user(s) to admin from config.`)
+  return promoted
+}
+
+/**
+ * All users with per-user counters, for the admin user list.
+ * @returns {Promise<Array<User & { filecount: number, conversationcount: number }>>}
+ */
+export const getAllUsersWithStats = async () => {
+  const res = await pool.query(
+    `SELECT u.*,
+       (SELECT COUNT(*) FROM files f WHERE f.ownerid = u.id)::int AS filecount,
+       (SELECT COUNT(*) FROM agent_conversations c WHERE c.userid = u.id)::int AS conversationcount
+     FROM users u
+     ORDER BY u.timestamp ASC`
+  )
+  return await parseUserRows(res.rows)
+}
+
+//- Smart-search agent conversation logs
+/**
+ * Create the conversation on first use, or bump last_at. The UPDATE only
+ * applies when the row belongs to the same user, so rowCount === 0 means the
+ * id is owned by someone else.
+ */
+export const upsertAgentConversation = async (id, userId, provider = null) => {
+  return await pool.query(
+    `INSERT INTO agent_conversations (id, userid, provider) VALUES ($1, $2, $3)
+     ON CONFLICT (id) DO UPDATE
+       SET last_at = NOW(),
+           provider = COALESCE(excluded.provider, agent_conversations.provider)
+       WHERE agent_conversations.userid = excluded.userid`,
+    [id, userId, provider]
+  )
+}
+
+export const addAgentMessage = async (conversationId, role, content, matchedFileIds = []) => {
+  return await pool.query(
+    `INSERT INTO agent_messages (id, conversationid, role, content, matched_file_ids)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [randomUUID().toString(), conversationId, role, content, matchedFileIds]
+  )
+}
+
+/**
+ * Conversations of one user, newest first, each with its ordered messages.
+ */
+export const getAgentHistoryByUserId = async (userId, limit = 20) => {
+  const res = await pool.query(
+    `SELECT c.id, c.provider, c.started_at AS "startedAt", c.last_at AS "lastAt",
+       COALESCE((
+         SELECT json_agg(json_build_object(
+                  'id', m.id, 'role', m.role, 'content', m.content,
+                  'matchedFileIds', m.matched_file_ids, 'timestamp', m.timestamp)
+                ORDER BY m.seq ASC)
+         FROM agent_messages m WHERE m.conversationid = c.id
+       ), '[]'::json) AS messages
+     FROM agent_conversations c
+     WHERE c.userid = $1
+     ORDER BY c.last_at DESC
+     LIMIT $2`,
+    [userId, limit]
+  )
+  return res.rows
+}
+
+//- Download audit trail
+/**
+ * Download logs where the given user was the downloader, newest first.
+ * File name comes from a LEFT JOIN so deleted files still show their id.
+ */
+export const getDownloadLogsByUserId = async (userId, limit = 200) => {
+  const res = await pool.query(
+    `SELECT d.id, d.fileid AS "fileId", f.name AS "fileName", d.ownerid AS "ownerId",
+       d.mode, d.watermarkvisible AS "watermarkVisible",
+       d.watermarkinvisible AS "watermarkInvisible", d.timestamp
+     FROM download_logs d
+     LEFT JOIN files f ON f.id = d.fileid
+     WHERE d.downloaderuserid = $1
+     ORDER BY d.timestamp DESC
+     LIMIT $2`,
+    [userId, limit]
+  )
+  return res.rows
 }
 
 // logger.info('Database pool initialized')

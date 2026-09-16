@@ -54,8 +54,6 @@ export const finishUpload = async (uploadInfo) => {
     const fileId = uploadInfo.id
     // Check mime type
     const fileMime = await fileTypeFromFile(getFilePath(userId, fileId))
-    console.log(uploadInfo.name)
-    console.log(fileMime)
     if (fileMime && riskyMimeTypes.includes(fileMime.mime)) {
       logger.warn('Client upload file with risky mime type.', { userId, ...fileMime })
       uploadInfoMap.delete(fileId)

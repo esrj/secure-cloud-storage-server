@@ -12,6 +12,7 @@ const uuidFormatRe = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{
 export const InvalidArgumentErrorMsg = 'Invalid arguments.'
 export const InternalServerErrorMsg = 'Internal server error.'
 export const NotLoggedInErrorMsg = 'Not logged in.'
+export const NotAdminErrorMsg = 'Admin only.'
 export const FileNotFoundErrorMsg = 'File not found.'
 export const EmailNotRegisteredErrorMsg = 'Email not registered.'
 export const EmailAlreadyRegisteredErrorMsg = 'Email already registered.'
@@ -90,6 +91,20 @@ const checkLoggedIn = (socket) => {
     }
   })
 
+  return true
+}
+
+/**
+ * Check that the socket's login carries the admin role (set from users.role at login).
+ * Callers must check login first; this only inspects the role.
+ * @param {*} socket
+ * @returns {boolean}
+ */
+const checkAdmin = (socket) => {
+  if (socket.role !== 'admin') {
+    logSocketWarning(socket, 'Admin-only action attempted by non-admin', { ip: socket.ip })
+    return false
+  }
   return true
 }
 
@@ -233,6 +248,7 @@ export async function decryptWithAES(encryptedText, key, iv) {
 
 export {
   checkLoggedIn,
+  checkAdmin,
   checkFolderExistsForUser,
   getFilePath,
   calculateFileHash,

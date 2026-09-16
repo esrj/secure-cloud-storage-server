@@ -6,7 +6,8 @@ import {
   deleteUserById,
   getUserByEmail,
   getUserByKey,
-  userStatusType
+  userStatusType,
+  userRoleType
 } from './StorageDatabase.js'
 import {
   InvalidArgumentErrorMsg,
@@ -43,6 +44,14 @@ import { retrieveUserShares, storeUserShares } from './SecretShareDatabase.js'
 import { sendEmailAuth } from './SMTPManager.js'
 import { randomInt } from 'node:crypto'
 import { checkLoginBlocked, userLoginFailure, userLogin, checkUserLoggedIn } from './UserLoginInfo.js'
+
+/**
+ * Whether an email is in the configured admin bootstrap list (case-insensitive).
+ */
+const isAdminEmail = (email) =>
+  ConfigManager.admin.emails.some(
+    (e) => e.trim().toLowerCase() === String(email ?? '').trim().toLowerCase()
+  )
 
 const authenticationBinder = (socket) => {
   /**
@@ -151,10 +160,12 @@ const authenticationBinder = (socket) => {
 
       const { message, cipher, spk } = await CryptoHandler.verifyGen(publicKey)
       socket.userId = userInfo.id
+      socket.role = userInfo.role === userRoleType.admin ? userRoleType.admin : userRoleType.user
       socket.randKey = message
       socket.pk = publicKey
       socket.name = userInfo.name
       socket.email = userInfo.email
+      socket.blockchainAddress = userInfo.address
       socket.askLogin = true
       logSocketInfo(socket, 'Asking client to respond with correct authentication key.')
       cb({ cipher, spk })
@@ -201,7 +212,19 @@ const authenticationBinder = (socket) => {
         delete socket.askLogin
         userLogin(socket.userId, socket)
         socket.authed = true
-        cb({ userInfo: { userId: socket.userId, name: socket.name, email: socket.email } })
+        cb({
+          userInfo: {
+            userId: socket.userId,
+            name: socket.name,
+            email: socket.email,
+            role: socket.role || userRoleType.user
+          }
+        })
+        // Ensure CLIENT_ROLE is present on-chain — cheap read + write only if missing.
+        // Acts as a safety net if setClientStatus failed/timed-out during registration.
+        BlockchainManager.ensureClientRole(socket.blockchainAddress).catch((err) => {
+          logSocketError(socket, err, { blockchainAddress: socket.blockchainAddress })
+        })
         return
       } else if (socket.askRegister) {
         // Send email auth
@@ -372,7 +395,8 @@ async function registerProcess(socket) {
       socket.pk,
       socket.blockchainAddress,
       socket.name,
-      socket.email
+      socket.email,
+      isAdminEmail(socket.email) ? userRoleType.admin : userRoleType.user
     )
     if (info.rowCount === 0) {
       throw new Error('Failed to add user to database. Might be id collision.')
@@ -391,14 +415,21 @@ async function registerProcess(socket) {
     }
     idToDeleteFolder = socket.userId
 
-    // Make client available to access blockchain
-    await BlockchainManager.setClientStatus(socket.blockchainAddress, true)
-
     logSocketInfo(socket, 'User registered.', {
       name: socket.name,
       email: socket.email,
       pk: socket.pk,
       blockchainAddress: socket.blockchainAddress
+    })
+
+    // Activate client on blockchain asynchronously.
+    // Registration (DB entry + folder) is already complete and is the source of
+    // truth. The blockchain record is an audit trail; a slow or temporarily
+    // unavailable chain must not block the registration response to the client.
+    BlockchainManager.setClientStatus(socket.blockchainAddress, true).catch((err) => {
+      logSocketError(socket, err, {
+        blockchainAddress: socket.blockchainAddress
+      })
     })
   } catch (error) {
     // Error when registering
