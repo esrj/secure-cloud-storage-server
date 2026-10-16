@@ -56,6 +56,15 @@ class ConfigManager {
   trustedAuthority = {
     url: ''
   }
+  // Fingerprint / security-key recovery. rpId must match the client (FidoProvider DEFAULT_RP_ID).
+  fido = {
+    rpId: 'secure-cloud-storage.local',
+    rpName: 'Secure Cloud Storage',
+    challengeTimeoutSec: 120,
+    recoverWindowMin: 10,
+    maxMethodsPerUser: 5,
+    maxRecoverAttempts: 5
+  }
   admin = {
     emails: []
   }
@@ -163,6 +172,18 @@ class ConfigManager {
       this.settings.agentLogMaxChars = config.has('settings.agentLogMaxChars')
         ? Number.parseInt(config.get('settings.agentLogMaxChars'))
         : 8000
+
+      // Fingerprint / security-key recovery (optional section; defaults above)
+      if (config.has('fido')) {
+        const fido = config.get('fido')
+        for (const key of ['rpId', 'rpName']) {
+          if (typeof fido[key] === 'string' && fido[key]) this.fido[key] = fido[key]
+        }
+        for (const key of ['challengeTimeoutSec', 'recoverWindowMin', 'maxMethodsPerUser', 'maxRecoverAttempts']) {
+          const value = Number.parseInt(fido[key])
+          if (Number.isFinite(value) && value > 0) this.fido[key] = value
+        }
+      }
 
       // Admin bootstrap list: these emails become admins at startup / registration
       const adminEmails = config.has('admin.emails') ? config.get('admin.emails') : []

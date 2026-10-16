@@ -27,3 +27,10 @@ README.md
 **/database
 **/dist
 **/logs
+
+# Runtime data and secrets are mounted, never baked into the image
+**/uploads
+**/ssh
+**/blockchain
+config/local.*
+test

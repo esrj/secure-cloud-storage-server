@@ -27,7 +27,9 @@ import {
   getTagsForFileIds,
   getAttrsForFileIds,
   getAllUsers,
-  getUserById
+  getUserById,
+  getFilesOfOwnerId,
+  getAllPublicFilesNotOwned
 } from './StorageDatabase.js'
 import {
   encodeTrackedUid,
@@ -245,6 +247,56 @@ const getFileListBinder = (socket) => {
       })
 
       logSocketInfo(socket, 'Responding file list to client.', request)
+      cb({ files: JSON.stringify(files), folders: JSON.stringify(folders) })
+    } catch (error) {
+      logSocketError(socket, error, request)
+      cb({ errorMsg: InternalServerErrorMsg })
+    }
+  })
+
+  /**
+   * Smart-search scope: every file the caller owns (all folders) plus every
+   * public file owned by someone else. Metadata only — same row shape as
+   * `get-file-list`, plus `ownerName` (names are encrypted at rest, so only the
+   * server can attach them) and the caller's folder list for path display.
+   * Crypto material of files the caller does not own is stripped.
+   */
+  socket.on('get-agent-file-scope', async (request, cb) => {
+    try {
+      const actionStr = 'Client asks for smart-search file scope'
+      logSocketInfo(socket, actionStr + '.')
+
+      if (!checkLoggedIn(socket)) {
+        logSocketWarning(socket, actionStr + ' but is not logged in.')
+        cb({ errorMsg: NotLoggedInErrorMsg })
+        return
+      }
+
+      const [own, publicOthers, folders, users] = await Promise.all([
+        getFilesOfOwnerId(socket.userId),
+        getAllPublicFilesNotOwned(socket.userId),
+        getAllFoldersByUserId(socket.userId),
+        getAllUsers()
+      ])
+      const files = [...own, ...publicOthers]
+      const fileIds = files.map((f) => f.id)
+      const tagsMap = fileIds.length ? await getTagsForFileIds(fileIds) : {}
+      const attrsMap = fileIds.length ? await getAttrsForFileIds(fileIds) : {}
+      const nameById = new Map(users.map((u) => [u.id, u.name]))
+      files.forEach((f) => {
+        f.tags = tagsMap[f.id] ?? []
+        f.attrIds = attrsMap[f.id] ?? []
+        f.ownerName = nameById.get(f.ownerId) ?? ''
+        if (f.ownerId !== socket.userId) {
+          delete f.cipher
+          delete f.spk
+        }
+      })
+
+      logSocketInfo(socket, 'Responding smart-search file scope to client.', {
+        own: own.length,
+        publicOthers: publicOthers.length
+      })
       cb({ files: JSON.stringify(files), folders: JSON.stringify(folders) })
     } catch (error) {
       logSocketError(socket, error, request)

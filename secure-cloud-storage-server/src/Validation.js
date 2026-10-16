@@ -46,6 +46,44 @@ export const EmailAuthResRequestSchema = z.object({
   emailAuth: z.string()
 })
 
+// RecoveryService.js (fingerprint / security-key recovery)
+const Base64UrlSchema = z.string().regex(/^[A-Za-z0-9_-]+$/)
+const RecoveryMethodIdSchema = z.uuidv4()
+const RecoveryLabelSchema = z.string().trim().max(64)
+
+export const FidoBindBeginRequestSchema = z.object({
+  label: RecoveryLabelSchema.optional()
+})
+
+export const FidoBindFinishRequestSchema = z.object({
+  credential: z.object({
+    id: Base64UrlSchema.max(1024),
+    clientDataJSON: Base64UrlSchema.max(4096),
+    attestationObject: Base64UrlSchema.max(16384)
+  }),
+  // Same encoding as secret-share: the client's Shamir shares in standard base64.
+  shares: z.base64().max(200000).array().min(2).max(10),
+  label: RecoveryLabelSchema.optional()
+})
+
+export const FidoRecoverBeginRequestSchema = z.object({
+  methodId: RecoveryMethodIdSchema
+})
+
+export const FidoRecoverFinishRequestSchema = z.object({
+  assertion: z.object({
+    id: Base64UrlSchema.max(1024),
+    clientDataJSON: Base64UrlSchema.max(4096),
+    authenticatorData: Base64UrlSchema.max(4096),
+    signature: Base64UrlSchema.max(1024),
+    userHandle: Base64UrlSchema.max(512).nullable().optional()
+  })
+})
+
+export const RecoveryMethodDeleteRequestSchema = z.object({
+  methodId: RecoveryMethodIdSchema
+})
+
 // FileManager.js
 export const DownloadFileRequestSchema = z.object({
   fileId: FileIdSchema

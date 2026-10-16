@@ -6,7 +6,10 @@
  * but the real boundary is `checkAdmin` here.
  *
  *   admin-list-users            → { users: [{ id, name, email, role, status, timestamp, fileCount, conversationCount }] }
- *   admin-export-conversations  → { user, conversations: [{ id, provider, startedAt, lastAt, messages: [...] }] }
+ *   admin-export-conversations  → { user, messageCount, sessionCount, messages: [...] }
+ *                                 messages are flattened across sessions and
+ *                                 sorted oldest-first, each carrying its own
+ *                                 conversationId for traceability.
  *   admin-user-download-logs    → { logs: [{ id, fileId, fileName, ownerId, mode, watermarkVisible, watermarkInvisible, timestamp }] }
  */
 import { logInvalidSchemaWarning, logSocketError, logSocketInfo, logSocketWarning } from './Logger.js'
@@ -21,10 +24,14 @@ import {
 import {
   getAllUsersWithStats,
   getUserById,
-  getAgentHistoryByUserId,
+  getAgentMessagesByUserId,
   getDownloadLogsByUserId
 } from './StorageDatabase.js'
 import { AdminUserIdRequestSchema } from './Validation.js'
+
+// Upper bound for one JSON export. Far above any realistic demo volume; a
+// clipped export keeps the newest messages.
+const EXPORT_MESSAGE_LIMIT = 5000
 
 /**
  * Shared precondition: logged in AND admin. Replies with the proper error
@@ -98,16 +105,24 @@ export const adminBinder = (socket) => {
         cb({ errorMsg: 'User not found.' })
         return
       }
-      const conversations = await getAgentHistoryByUserId(userId, 500)
+      const rows = await getAgentMessagesByUserId(userId, EXPORT_MESSAGE_LIMIT)
+      // The message id is UNIQUE in the table, so this can only ever be a
+      // no-op — kept as a guard so an export can never show a turn twice.
+      const seen = new Set()
+      const messages = rows.filter((m) => !seen.has(m.id) && seen.add(m.id))
+      const sessionCount = new Set(messages.map((m) => m.conversationId)).size
       logSocketInfo(socket, 'Exported user conversations.', {
         targetUserId: userId,
-        conversations: conversations.length
+        messages: messages.length,
+        sessions: sessionCount
       })
       cb({
         user: publicUser(target),
         exportedBy: socket.userId,
         exportedAt: new Date().toISOString(),
-        conversations
+        messageCount: messages.length,
+        sessionCount,
+        messages
       })
     } catch (error) {
       logSocketError(socket, error, request)

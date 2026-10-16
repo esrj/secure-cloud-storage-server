@@ -76,5 +76,12 @@ smtp:
   enabled: true
   useMailerSend: false
   apiKey: ''
+fido: # 指紋帳號復原（FIDO2 安全金鑰）。rpId 必須與 Client 端 FidoProvider 相同
+  rpId: secure-cloud-storage.local
+  rpName: Secure Cloud Storage
+  challengeTimeoutSec: 120 # challenge 有效秒數，一次性
+  recoverWindowMin: 10 # Email OTP 通過後，多久內可以用金鑰復原
+  maxMethodsPerUser: 5 # 每個帳號最多綁定幾支金鑰
+  maxRecoverAttempts: 5 # 同一次 OTP 內金鑰驗證失敗幾次後必須重新收信
 admin: # 啟動與註冊時，email 在此清單者自動成為管理員；亦可直接在資料庫設定 users.role
   emails: []

@@ -12,6 +12,7 @@ import authenticationBinder from './Authentication.js'
 import { requestBinder } from './RequestManager.js'
 import { adminBinder } from './AdminManager.js'
 import { agentLogBinder } from './AgentLogManager.js'
+import { recoveryBinder } from './RecoveryManager.js'
 import ConfigManager from './ConfigManager.js'
 import { createServer } from 'node:https'
 import { readFileSync } from 'node:fs'
@@ -67,6 +68,7 @@ io.on('connection', (socket) => {
   requestBinder(socket, io)
   agentLogBinder(socket)
   adminBinder(socket)
+  recoveryBinder(socket)
 })
 
 const emitToSocket = (socketId, event, ...data) => {

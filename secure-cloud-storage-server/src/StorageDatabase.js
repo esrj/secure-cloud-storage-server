@@ -1037,6 +1037,35 @@ export const getAgentHistoryByUserId = async (userId, limit = 20) => {
   return res.rows
 }
 
+/**
+ * Every smart-search message of one user as a single chronological list,
+ * flattened across conversations — the shape the admin JSON export uses.
+ * `seq` is a global BIGSERIAL, so ordering by it gives true insertion order
+ * even when turns from different sessions interleave. When `limit` clips the
+ * result it keeps the newest messages, then returns them oldest-first.
+ * @param {string} userId
+ * @param {number} limit
+ */
+export const getAgentMessagesByUserId = async (userId, limit = 1000) => {
+  const res = await pool.query(
+    `SELECT t.id, t.role, t.content, t."matchedFileIds", t.timestamp,
+            t."conversationId", t.provider
+     FROM (
+       SELECT m.seq, m.id, m.role, m.content,
+              m.matched_file_ids AS "matchedFileIds", m.timestamp,
+              m.conversationid AS "conversationId", c.provider
+       FROM agent_messages m
+       JOIN agent_conversations c ON c.id = m.conversationid
+       WHERE c.userid = $1
+       ORDER BY m.seq DESC
+       LIMIT $2
+     ) t
+     ORDER BY t.seq ASC`,
+    [userId, limit]
+  )
+  return res.rows
+}
+
 //- Download audit trail
 /**
  * Download logs where the given user was the downloader, newest first.

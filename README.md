@@ -95,14 +95,14 @@ flowchart LR
 | PRE 分享 | Owner 同意時 Client 產生 requester-specific rekey。Server 只重加密 AES key capsule、複製原密文，以新 UUID 在 requester 名下建立 permission `0` 的檔案，並寫鏈上授權/重加密紀錄。 | [`client/RequestManager.js`](secure-cloud-storage-client/src/main/RequestManager.js)<br>[`KeyManager.js`](secure-cloud-storage-client/src/main/KeyManager.js)<br>[`server/RequestManager.js`](secure-cloud-storage-server/src/RequestManager.js)<br>[`CryptoHandler.js`](secure-cloud-storage-server/src/CryptoHandler.js) |
 | ABSE metadata 與搜尋 | Permission `1` 且 tags 非空時，Client 才產生 CTw/CT/CT*；沒有 tags 的公開檔不具可搜尋索引。查詢時每個 tag 建立 trapdoor；Server 驗證 trapdoor 與明文 tag 的綁定後做 OR 搜尋、去重，回傳 permission `1` 且非本人擁有的結果。每次最多 5 tags。 | [`client/ABSEManager.js`](secure-cloud-storage-client/src/main/ABSEManager.js)<br>[`server/ABSEManager.js`](secure-cloud-storage-server/src/ABSEManager.js)<br>[`server/FileManager.js`](secure-cloud-storage-server/src/FileManager.js)<br>[`PublicTable.jsx`](secure-cloud-storage-client/src/renderer/src/components/PublicTable.jsx)<br>[`SearchBar.jsx`](secure-cloud-storage-client/src/renderer/src/components/SearchBar.jsx) |
 | TA 搜尋金鑰 | Client 取得 `/pp` 後，以 PRE challenge 向 TA 證明已註冊且持有私鑰；TA 讀取 user attributes，建立向量 `y`，以 BLS12-381 `KeyGen` 回傳 ABSE search key。 | [`TA/index.js`](trusted-authority/index.js)<br>[`TrustedAuthority.js`](trusted-authority/src/TrustedAuthority.js)<br>[`TA/Database.js`](trusted-authority/src/Database.js)<br>[`TA/Communication.js`](trusted-authority/src/Communication.js) |
-| 帳號備份與復原 | Client 將 wallet private key 與 PRE keys 以額外密碼衍生的 AES key 加密，再產生 10 份、threshold 2 的 Shamir shares；預設三個 share DB 各保存前 3 份中的一份。復原需 Email OTP、至少 2 份可用 share 與原額外密碼。 | [`SecretSharing.js`](secure-cloud-storage-client/src/main/SecretSharing.js)<br>[`client/LoginManager.js`](secure-cloud-storage-client/src/main/LoginManager.js)<br>[`server/SecretShareDatabase.js`](secure-cloud-storage-server/src/SecretShareDatabase.js)<br>[`server/Authentication.js`](secure-cloud-storage-server/src/Authentication.js) |
+| 帳號備份與復原 | Client 將 wallet private key 與 PRE keys 以額外密碼衍生的 AES key 加密，再產生 10 份、threshold 2 的 Shamir shares；預設三個 share DB 各保存前 3 份中的一份。復原需 Email OTP、至少 2 份可用 share 與原額外密碼。另可綁定 FIDO2 安全金鑰（YubiKey Bio）：金鑰按指紋後以 hmac-secret 產生固定秘密值，取代額外密碼導出 key，碎片流程相同；復原需 Email OTP、實體金鑰與指紋或 PIN，Server 驗過簽章與 UV 旗標才釋出該方法的碎片。設計見 [`指紋復原計劃.md`](指紋復原計劃.md)。 | [`SecretSharing.js`](secure-cloud-storage-client/src/main/SecretSharing.js)<br>[`client/LoginManager.js`](secure-cloud-storage-client/src/main/LoginManager.js)<br>[`client/RecoveryManager.js`](secure-cloud-storage-client/src/main/RecoveryManager.js)<br>[`client/FidoProvider.js`](secure-cloud-storage-client/src/main/FidoProvider.js)<br>[`fido_helper.py`](secure-cloud-storage-client/resources/fido/fido_helper.py)<br>[`server/SecretShareDatabase.js`](secure-cloud-storage-server/src/SecretShareDatabase.js)<br>[`server/Authentication.js`](secure-cloud-storage-server/src/Authentication.js)<br>[`server/RecoveryService.js`](secure-cloud-storage-server/src/RecoveryService.js)<br>[`server/FidoVerifier.js`](secure-cloud-storage-server/src/FidoVerifier.js) |
 | Client SQLite 備份 | 舊版 tags/attrs 已搬至 PostgreSQL，本機 SQLite 目前主要是相容/placeholder；關窗時仍以 PRE secret material 衍生 AES key 加密，上傳為使用者目錄的 `database.db`，復原時下載解密。 | [`DatabaseManager.js`](secure-cloud-storage-client/src/main/DatabaseManager.js)<br>[`HttpsServer.js`](secure-cloud-storage-server/src/HttpsServer.js) |
 | 下載浮水印 | PDF、PNG、JPEG、DOCX、TXT 支援。現行「原檔」模式對支援格式仍加入不可視追蹤資訊；「浮水印」模式加入可視與不可視內容。Server 看不到解密後檔案，實際轉換在 Client。 | [`WatermarkProcessor.js`](secure-cloud-storage-client/src/main/WatermarkProcessor.js)<br>[`DownloadOptionsDialog.jsx`](secure-cloud-storage-client/src/renderer/src/components/DownloadOptionsDialog.jsx)<br>[`server/FileManager.js`](secure-cloud-storage-server/src/FileManager.js) |
 | 浮水印下載稽核 | Server 以 server-only `watermark.key` 產生 tracked UID，先建立 socket-bound pending request；只有 Client 確認檔案成功落盤才寫 `download_logs`。Request single-use、TTL 10 分鐘。 | [`WatermarkTracker.js`](secure-cloud-storage-server/src/WatermarkTracker.js)<br>[`server/FileManager.js`](secure-cloud-storage-server/src/FileManager.js)<br>[`StorageDatabase.js`](secure-cloud-storage-server/src/StorageDatabase.js) |
 | 浮水印追蹤/鑑識（管理員） | Renderer 本機解析 PDF keywords/text、PNG 的 `tEXt`/R-channel LSB、JPEG `COM` metadata（detector 仍 best-effort 試 LSB）、DOCX custom property/XML、TXT marker/zero-width chars；完整 `v1...` tracked UID 會自動送 Server 驗證，短 prefix 則手動比對。檔案 bytes 不會為偵測而上傳。頁面與 `decode-watermark-uid` 皆限 `users.role = admin`；解出使用者後同頁列出其 `download_logs`（`admin-user-download-logs`），形成「外流檔案 → 下載者 → 何時下載哪個檔」的追溯鏈。 | [`watermarkDetector.js`](secure-cloud-storage-client/src/renderer/src/watermarkDetector.js)<br>[`WatermarkDetectPage.jsx`](secure-cloud-storage-client/src/renderer/src/components/WatermarkDetectPage.jsx)<br>[`WatermarkTracker.js`](secure-cloud-storage-server/src/WatermarkTracker.js) |
 | 本機智慧分類 | 上傳前可選 `off`、`fast`、`medium`。從 TXT/MD/PDF/DOCX 擷取文字，使用本機 Qwen GGUF 分成海軍、陸軍、空軍、聯合作戰、演訓戰備、其他；上傳完成後由使用者確認並批次套用 metadata。 | [`ClassifyService.js`](secure-cloud-storage-client/src/main/services/ClassifyService.js)<br>[`TextExtractService.js`](secure-cloud-storage-client/src/main/services/TextExtractService.js)<br>[`LlamaCppClient.js`](secure-cloud-storage-client/src/main/services/LlamaCppClient.js)<br>[`PostUploadDialog.jsx`](secure-cloud-storage-client/src/renderer/src/components/PostUploadDialog.jsx) |
-| 管理員權限與稽核 | `users.role`（`admin`/`user`）於登入時讀入 `socket.role`，Server 端 `checkAdmin` 把關所有 `admin-*` 事件與 `decode-watermark-uid`；管理員來源為 Server `admin.emails`（啟動與註冊時自動設定）或直接改 DB。管理員頁「使用者管理」列出所有使用者（角色、狀態、檔案數、對話數），唯一動作是「下載對話紀錄」：main 以 `admin-export-conversations` 取回後寫成 JSON。NavBar 只對 admin 顯示管理頁籤，真正邊界在 Server。 | [`AdminManager.js`](secure-cloud-storage-server/src/AdminManager.js)<br>[`server/Utils.js`](secure-cloud-storage-server/src/Utils.js)<br>[`adminIpc.js`](secure-cloud-storage-client/src/main/ipc/adminIpc.js)<br>[`AdminUsersPage.jsx`](secure-cloud-storage-client/src/renderer/src/components/AdminUsersPage.jsx)<br>[`NavBar.jsx`](secure-cloud-storage-client/src/renderer/src/components/NavBar.jsx) |
-| 智慧搜尋 Agent（Ollama/Gemini） | Renderer 把目前已載入資料夾清單交給 main；Ollama provider 可搜尋清單內全部（含私人）檔案，Gemini provider 依傳入的 `perm===1` 只篩公開 metadata。LLM 先把自然語言轉成 JSON filter（解析後有 dotted-key 正規化）；本機 JS hard-filter/rank top 20，再由 LLM 摘要。LLM 失敗時退回本機 keyword search。Provider 由 `agent.provider` 決定：預設 `ollama`（本機 `http://localhost:11434`，模型未指定時自動選用 qwen 優先的已安裝模型，`num_ctx` 預設 8192、關閉 thinking），設為 `gemini` 才走 Gemini API。此 public-only gate 沒有向 Server 重新取資料/授權。每輪對話（使用者訊息、回覆、命中檔案 ID、provider）以 `agent-log` 保存於 Server，登入時以 `agent-my-history` 回填最近一段對話，清除對話即開新 conversation。 | [`AgentService.js`](secure-cloud-storage-client/src/main/services/AgentService.js)<br>[`MetadataCollector.js`](secure-cloud-storage-client/src/main/services/MetadataCollector.js)<br>[`LlmClient.js`](secure-cloud-storage-client/src/main/services/LlmClient.js)<br>[`OllamaClient.js`](secure-cloud-storage-client/src/main/services/OllamaClient.js)<br>[`GeminiClient.js`](secure-cloud-storage-client/src/main/services/GeminiClient.js)<br>[`AgentPage.jsx`](secure-cloud-storage-client/src/renderer/src/components/AgentPage.jsx)<br>[`AgentLogManager.js`](secure-cloud-storage-server/src/AgentLogManager.js) |
+| 管理員權限與稽核 | `users.role`（`admin`/`user`）於登入時讀入 `socket.role`，Server 端 `checkAdmin` 把關所有 `admin-*` 事件與 `decode-watermark-uid`；管理員來源為 Server `admin.emails`（啟動與註冊時自動設定）、`npm run set-admin`（終端指令，即時生效）或直接改 DB。管理員頁「使用者管理」列出所有使用者（角色、狀態、檔案數），唯一動作是「下載對話紀錄」：main 以 `admin-export-conversations` 取回後寫成 JSON。匯出是**跨 session 攤平的單一訊息陣列**（`messages`，依寫入順序由舊到新，依訊息 id 去重，每則帶 `conversationId`/`provider` 可回溯是哪一次使用），另有 `messageCount`/`sessionCount`；單次上限 5000 則，超過時保留最新的。NavBar 只對 admin 顯示管理頁籤，真正邊界在 Server。 | [`AdminManager.js`](secure-cloud-storage-server/src/AdminManager.js)<br>[`set-admin.mjs`](secure-cloud-storage-server/scripts/set-admin.mjs)<br>[`server/Utils.js`](secure-cloud-storage-server/src/Utils.js)<br>[`adminIpc.js`](secure-cloud-storage-client/src/main/ipc/adminIpc.js)<br>[`AdminUsersPage.jsx`](secure-cloud-storage-client/src/renderer/src/components/AdminUsersPage.jsx)<br>[`NavBar.jsx`](secure-cloud-storage-client/src/renderer/src/components/NavBar.jsx) |
+| 智慧搜尋 Agent（Ollama/Gemini） | Renderer 以 `agent:file-scope` 取得專用清單（Server `get-agent-file-scope`：自己的全部檔案 + 其他人的公開檔案，附 ownerName、tags 與自己的資料夾清單，非自己檔案不帶 cipher/spk）交給 main；Ollama provider 可搜尋清單內全部（含私人）檔案，Gemini provider 依 `perm===1` 只篩公開 metadata。LLM 先把自然語言轉成 JSON filter（解析後有 dotted-key 正規化）；本機 JS hard-filter/rank top 20，再由 LLM 摘要。LLM 失敗時退回本機 keyword search。Provider 由 `agent.provider` 決定：預設 `ollama`（本機 `http://localhost:11434`，模型未指定時自動選用 qwen 優先的已安裝模型，`num_ctx` 預設 8192、關閉 thinking），設為 `gemini` 才走 Gemini API。此 public-only gate 沒有向 Server 重新取資料/授權。每輪對話（使用者訊息、回覆、命中檔案 ID、provider）以 `agent-log` 保存於 Server，登入時以 `agent-my-history` 回填最近一段對話供顯示與模型上下文，但**不沿用該 conversation id**：每次登入與每次清除對話都會開新的 conversation，稽核紀錄因此以單次使用為單位分段，不會累積成跨日的單一紀錄。 | [`AgentService.js`](secure-cloud-storage-client/src/main/services/AgentService.js)<br>[`MetadataCollector.js`](secure-cloud-storage-client/src/main/services/MetadataCollector.js)<br>[`LlmClient.js`](secure-cloud-storage-client/src/main/services/LlmClient.js)<br>[`OllamaClient.js`](secure-cloud-storage-client/src/main/services/OllamaClient.js)<br>[`GeminiClient.js`](secure-cloud-storage-client/src/main/services/GeminiClient.js)<br>[`AgentPage.jsx`](secure-cloud-storage-client/src/renderer/src/components/AgentPage.jsx)<br>[`AgentLogManager.js`](secure-cloud-storage-server/src/AgentLogManager.js) |
 | Schema 與資料庫啟動 | Server 啟動時以 idempotent DDL 建立/補齊主 DB 與 secret-share DB schema；主 DB 失敗會中止，個別 share DB 失敗只警告。 | [`SchemaInitializer.js`](secure-cloud-storage-server/src/SchemaInitializer.js)<br>[`StorageDatabase.js`](secure-cloud-storage-server/src/StorageDatabase.js)<br>[`SecretShareDatabase.js`](secure-cloud-storage-server/src/SecretShareDatabase.js) |
 | 管理與日誌 | Cloud CLI 可看使用者、線上狀態、檔案、requests/responses，並啟用/停用/刪除/更新帳號；TA CLI 管理全域與使用者屬性。Server CLI 透過 mode `0600` 的 `/tmp/log.sock` 取得線上資料與寫管理 log。 | [`server/CLI.js`](secure-cloud-storage-server/CLI.js)<br>[`CLIListener.js`](secure-cloud-storage-server/src/CLIListener.js)<br>[`TA/CLI.js`](trusted-authority/CLI.js)<br>[`Logger.js`](secure-cloud-storage-server/src/Logger.js) |
 
@@ -412,6 +412,7 @@ flowchart TB
 | `file_tags`, `file_attrs` | 明文 tag 與 attribute ID。 |
 | `download_logs` | Downloader、owner、mode、可視/不可視 flags、payload hash、時間。 |
 | `agent_conversations`, `agent_messages` | 智慧搜尋對話：每段對話一筆（owner、provider、起訖時間），每則訊息一筆（role、明文 content、命中檔案 ID、`seq` 排序）。 |
+| `recovery_method` | 綁定的安全金鑰：credential ID、COSE public key、簽章計數器、hmac-secret salt、AAGUID、名稱與使用時間。都不是秘密，碎片在 share DB 以同一個 id 分組。 |
 
 檔案密文不放 PostgreSQL，而是存成：
 
@@ -426,10 +427,10 @@ secure-cloud-storage-server/<uploads>/<owner-user-id>/<file-id>
 預設 `secret_share1`、`secret_share2`、`secret_share3` 三個 PostgreSQL DB 各有：
 
 ```text
-secret_share(userid, share, retrievable)
+secret_share(userid, method_id, share, retrievable)   -- PRIMARY KEY (userid, method_id)
 ```
 
-讀取時個別 DB 失敗會被容忍；實際復原仍至少需要 Shamir threshold 的 2 份 share。
+`method_id` 為 `password`（額外密碼備份）或 `recovery_method.id`（安全金鑰），每個方法各一組碎片。舊版以 `userid` 為主鍵的表會在 Server 啟動時自動升級，既有資料歸為 `password`；還原 SQL 見 [`sharedb.sql`](secure-cloud-storage-server/sharedb.sql)。讀取時個別 DB 失敗會被容忍；實際復原仍至少需要 Shamir threshold 的 2 份 share。
 
 ### Trusted Authority SQLite
 
@@ -486,12 +487,13 @@ Client 上傳呼叫會包含 file UUID、密文 hash 與 filename metadata；Ser
 
 | 領域 | Client → Server | Server → Client / callback |
 |---|---|---|
-| Auth | `login`, `register`, `auth-res`, `email-auth-res`, `secret-share`, `secret-recover` | challenge、user info（含 `role`）、shares/error。 |
-| Files | `upload-file-pre`, `download-file-pre`, `delete-file`, `get-file-list`, `add-folder`, `delete-folder`, `get-all-folders`, `move-file`, `update-file-desc-perm` | `upload-file-res`、lists/result。 |
+| Auth | `login`, `register`, `auth-res`, `email-auth-res`, `secret-share`, `secret-recover` | challenge、user info（含 `role`）、shares/error；復原的 `email-auth-res` 另回 `methods`。 |
+| Security-key recovery | 登入後：`recovery-methods`, `fido-bind-begin`, `fido-bind-finish`, `recovery-method-delete`；Email OTP 後：`fido-recover-begin`, `fido-recover-finish` | challenge（一次性、120 秒）與 salt、method、該方法的 shares/error。 |
+| Files | `upload-file-pre`, `download-file-pre`, `delete-file`, `get-file-list`, `add-folder`, `delete-folder`, `get-all-folders`, `move-file`, `update-file-desc-perm`, `get-agent-file-scope` | `upload-file-res`、lists/result。 |
 | Search | `search-files` | `partial-search-files`、final result。 |
 | Requests | `request-file`, `delete-request`, `respond-request`, `get-request-list`, `get-requested-list` | `new-request`, `new-response`、lists/result。 |
 | Watermark | `download-file-with-watermark`, `confirm-watermark-download`, `decode-watermark-uid`（admin） | request/meta、commit result、identity matches。 |
-| Agent log / Admin | `agent-log`, `agent-my-history`, `admin-list-users`, `admin-export-conversations`, `admin-user-download-logs` | ok/conversations、users、export、logs；`admin-*` 需 `users.role = admin`。 |
+| Agent log / Admin | `agent-log`, `agent-my-history`, `admin-list-users`, `admin-export-conversations`, `admin-user-download-logs` | ok/conversations、users、`{ user, messageCount, sessionCount, messages[] }`、logs；`admin-*` 需 `users.role = admin`。 |
 
 TA 另提供 `GET /pp`，以及 Socket.IO `auth` → `auth-res` challenge flow。
 
@@ -506,6 +508,7 @@ TA 另提供 `GET /pp`，以及 Socket.IO `auth` → `auth-res` challenge flow�
 - Cloud Server 與 TA 的 TLS key/certificate。
 - 若使用 SFTP，需要 Server SSH Ed25519 host key。
 - Production 註冊/復原需要 SMTP 或 MailerSend。
+- 指紋帳號復原需要 Client 端 Python 3 與 `fido2` 套件（`pip3 install "fido2>=2.2"`），以及支援 hmac-secret 的 FIDO2 安全金鑰，例如 YubiKey Bio；到貨驗證可跑 `python3 scripts/fido_spike.py`。
 - 本機分類需要另外配置 Qwen GGUF 模型。
 
 ### 1. 安裝 dependencies
@@ -585,6 +588,27 @@ smtp:
 admin:
   emails: # 啟動與註冊時自動設為管理員；也可直接修改 users.role
     - admin@example.com
+```
+
+管理員也可以用 Server 的 `set-admin` 指令即時調整，不需重啟：
+
+```sh
+cd secure-cloud-storage-server
+npm run set-admin -- --list                        # 列出所有使用者與角色
+npm run set-admin -- someone@example.com           # 設為管理員
+npm run set-admin -- --remove someone@example.com  # 取消管理員
+```
+
+對象可用 email、使用者 ID 或名稱，皆為完全比對（name/email 在 DB 為 AES 加密，指令比對的是解密後的值，所以純 SQL 只能用 id）。指令直接寫入 `users.role`，可重複執行；被異動的使用者需重新登入才會套用。取消管理員時若該 email 仍列在 `admin.emails`，指令會警告下次啟動會被重新升權。
+
+稽核紀錄的維護指令（同樣只在本機執行，socket 不提供刪除入口）：
+
+```sh
+cd secure-cloud-storage-server
+npm run purge-agent-log -- --list          # 列出所有對話、訊息數與 e2e 測試訊息數
+npm run purge-agent-log -- --e2e           # 預覽要清除的 e2e 測試訊息
+npm run purge-agent-log -- --e2e --yes     # 實際清除（保留同一段對話中的真實訊息）
+npm run purge-agent-log -- <id> --yes      # 刪除指定的一段對話
 ```
 
 並提供以下 runtime files/directories：
@@ -697,6 +721,8 @@ agent:
 - `ollama`（預設）：走本機 Ollama `/api/chat`（`OLLAMA_URL`/`OLLAMA_MODEL` env 可覆寫），關閉 thinking 輸出；查詢、對話與 metadata 都不離開本機，因此可搜尋目前清單內全部（含私人/不公開）檔案。Ollama 未啟動或呼叫失敗時，Agent 退回本機 keyword search。
 - `gemini`：只搜尋 `perm===1` 的公開 metadata，且查詢/對話/結果 metadata 會送往 Gemini API。
 
+搜尋範圍（`get-agent-file-scope`）：使用者自己的全部檔案（所有資料夾）加上其他人的公開檔案，只有 metadata（檔名、標籤、日期、大小、權限、說明、上傳者、資料夾路徑），不含內容與密文；模型可用 `is_own` 與 `folder_path.contains` 篩選，結果卡片會標示「我的檔案/路徑」或「公開檔案（擁有者）」，別人的檔案只提供「請求文件」。Gemini 模式再以 `perm===1` 篩選，私人與不公開檔案的 metadata 不會出本機。
+
 #### Gemini provider 的 key 設定
 
 開發用 key 設定範例：
@@ -773,7 +799,7 @@ Production code 固定到 `process.resourcesPath/agentApiKeys.json` 讀 key，�
 32. **Server `config/local.yaml` 在工作樹中含疑似真實憑證。** 包含 SMTP app password、資料庫密碼與 RPC endpoint；應立即改密、改用環境變數/secret 注入，並確認未被提交進版本控制歷史。
 33. **Client 傳輸層有兩個無效/暫時性設定。** `change-protocol` IPC 只改 `process.env.FILE_PROTOCOL`，但傳輸程式讀的是 `GlobalValueManager.serverConfig.protocol`，切換完全 inert；`MessageManager` 以 `upgrade: false` 把 Socket.IO 鎖死在 long-polling（註解標為暫時 workaround），應確認 production 是否要恢復 WebSocket upgrade。
 34. **Gemini API key 以 URL query string 傳送。** `GeminiClient` 以 `?key=` 帶 key，容易落入 log/proxy 紀錄；應改用 `x-goog-api-key` header。
-35. **智慧搜尋對話紀錄以明文存於主 DB，且管理員可匯出所有人的紀錄。** 這是設計上的稽核需求（`agent-log` 為 Client 主動上報，Server 無法驗證內容真偽），但代表主 DB 外洩會連同對話內容外洩；對話內容含檔名/描述等 metadata，不含檔案內容。
+35. **智慧搜尋對話紀錄以明文存於主 DB，且管理員可匯出所有人的紀錄。** 紀錄透過 socket 只能新增不能刪除；本機維護指令 `npm run purge-agent-log`（預設僅預覽，需 `--yes` 才刪除）可清除測試資料，`scripts/admin_e2e.mjs` 跑完會自動刪掉自己寫入的那段對話。 這是設計上的稽核需求（`agent-log` 為 Client 主動上報，Server 無法驗證內容真偽），但代表主 DB 外洩會連同對話內容外洩；對話內容含檔名/描述等 metadata，不含檔案內容。
 
 ## 建議後續工作優先順序
 

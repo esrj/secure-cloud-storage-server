@@ -41,6 +41,7 @@ import {
 } from './Validation.js'
 import BlockchainManager from './BlockchainManager.js'
 import { retrieveUserShares, storeUserShares } from './SecretShareDatabase.js'
+import { listRecoveryMethods } from './RecoveryManager.js'
 import { sendEmailAuth } from './SMTPManager.js'
 import { randomInt } from 'node:crypto'
 import { checkLoginBlocked, userLoginFailure, userLogin, checkUserLoggedIn } from './UserLoginInfo.js'
@@ -210,6 +211,8 @@ const authenticationBinder = (socket) => {
 
       if (socket.askLogin) {
         delete socket.askLogin
+        delete socket.recoverVerified
+        delete socket.fidoRecover
         userLogin(socket.userId, socket)
         socket.authed = true
         cb({
@@ -293,6 +296,8 @@ const authenticationBinder = (socket) => {
         return
       }
       // Ask and wait for email authentication
+      delete socket.recoverVerified
+      delete socket.fidoRecover
       socket.userId = userInfo.id
       socket.emailAuth = await createSendEmailAuth(email, userInfo.name)
       socket.email = email
@@ -347,9 +352,15 @@ const authenticationBinder = (socket) => {
 
       if (socket.askRecover) {
         delete socket.askRecover
+        // Security-key recovery (fido-recover-*) is allowed for this user for a limited time.
+        socket.recoverVerified = { userId: socket.userId, at: Date.now(), failures: 0 }
         logSocketInfo(socket, 'Retrieving user secret shares')
-        const shares = await retrieveUserShares(socket.userId)
-        cb({ shares })
+        const [shares, methods] = await Promise.all([
+          retrieveUserShares(socket.userId),
+          listRecoveryMethods(socket.userId)
+        ])
+        // `shares` are the password method's, as before; `methods` lists every option.
+        cb({ shares, methods: methods.map(({ id, type, label }) => ({ id, type, label })) })
         return
       } else if (socket.askRegister) {
         delete socket.askRegister

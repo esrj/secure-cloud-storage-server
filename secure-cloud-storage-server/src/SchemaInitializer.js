@@ -10,7 +10,7 @@
  *                        ABSE tables (ctw_table / ct_table / ctstar_table),
  *                        file_tags, file_attrs, download_logs,
  *                        agent_conversations, agent_messages
- *   • secret_share1/2/3 — secret_share table in each
+ *   • secret_share1/2/3 — secret_share table in each (keyed by userid + method_id)
  *
  * The Trusted Authority uses SQLite (better-sqlite3) and already creates its
  * own tables with IF NOT EXISTS inside Database.js — no changes needed there.
@@ -18,6 +18,7 @@
 import { Client } from 'pg'
 import ConfigManager from './ConfigManager.js'
 import { logger } from './Logger.js'
+import { RECOVERY_METHOD_TABLE_SQL, SECRET_SHARE_SQLS } from './RecoverySchema.js'
 
 // ─── Main storage database schema ─────────────────────────────────────────
 //
@@ -163,17 +164,13 @@ const MAIN_COLUMN_ADDITIONS = [
   `ALTER TABLE files ADD COLUMN IF NOT EXISTS infoblocknumber  INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE files ADD COLUMN IF NOT EXISTS verifyblocknumber INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user'`,
+  // Fingerprint / security-key recovery (see RecoverySchema.js)
+  RECOVERY_METHOD_TABLE_SQL,
 ]
 
 // ─── Secret-share database schema ─────────────────────────────────────────
-
-const SECRET_SHARE_TABLE_SQL = `
-CREATE TABLE IF NOT EXISTS secret_share (
-  userid      TEXT    NOT NULL PRIMARY KEY,
-  share       TEXT    NOT NULL,
-  retrievable BOOLEAN NOT NULL
-);
-`
+// Defined in RecoverySchema.js: the table is keyed by (userid, method_id), and older
+// tables keyed by userid alone are upgraded in place (existing rows = password method).
 
 // ─── Internal helpers ──────────────────────────────────────────────────────
 
@@ -435,7 +432,7 @@ export async function initializeSchemas() {
     const cfg   = shareConfigs[i]
     const label = `secret_share DB #${i + 1} "${cfg.database}" @ ${cfg.host}:${cfg.port}`
     try {
-      await runWithClient(cfg, label, [SECRET_SHARE_TABLE_SQL])
+      await runWithClient(cfg, label, SECRET_SHARE_SQLS)
     } catch (err) {
       if (err.code === MISSING_ROLE_CODE || err.code === MISSING_DB_CODE) {
         // Missing role/database — bootstrap (idempotent), then retry once.
@@ -445,7 +442,7 @@ export async function initializeSchemas() {
             await bootstrapRoleAndDatabases(mainCfg, shareConfigs)
             shareBootstrapDone = true
           }
-          await runWithClient(cfg, label, [SECRET_SHARE_TABLE_SQL])
+          await runWithClient(cfg, label, SECRET_SHARE_SQLS)
         } catch (retryErr) {
           logger.warn(`[SchemaInitializer] ${label} init skipped after bootstrap retry: ${retryErr.message}`)
         }

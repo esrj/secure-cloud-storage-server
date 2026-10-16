@@ -90,3 +90,20 @@ CREATE TABLE IF NOT EXISTS file_attrs (
     PRIMARY KEY (fileid, attrid),
     FOREIGN KEY (fileid) REFERENCES files(id) ON DELETE CASCADE
 );
+-- Fingerprint / security-key account recovery (src/RecoverySchema.js).
+-- Public credential data only; the matching shares are in secret_share with method_id = id.
+CREATE TABLE IF NOT EXISTS recovery_method (
+    id TEXT PRIMARY KEY NOT NULL,
+    userid TEXT NOT NULL,
+    type TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    credential_id TEXT NOT NULL UNIQUE,
+    public_key TEXT NOT NULL,
+    sign_count BIGINT NOT NULL DEFAULT 0,
+    salt TEXT NOT NULL,
+    aaguid TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    last_used_at TIMESTAMPTZ,
+    FOREIGN KEY (userid) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS recovery_method_userid_idx ON recovery_method (userid);

@@ -8,13 +8,16 @@
     "test": "jest",
     "start": "node index.js",
     "build": "node build.js ",
-    "manage": "node CLI.js"
+    "manage": "node CLI.js",
+    "set-admin": "node scripts/set-admin.mjs",
+    "purge-agent-log": "node scripts/purge-agent-log.mjs"
   },
   "author": "",
   "license": "ISC",
   "dependencies": {
     "@aldenml/ecc": "^1.1.0",
     "@inquirer/prompts": "^8.0.1",
+    "@simplewebauthn/server": "^14.0.2",
     "config": "^4.1.1",
     "ethers": "^6.15.0",
     "express": "^5.1.0",

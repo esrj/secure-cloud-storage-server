@@ -1,0 +1,36 @@
+# Copy to runtime/server/config/local.yaml (init-runtime.sh does this) and replace every CHANGE_ME.
+# Overrides secure-cloud-storage-server/config/default.yaml inside the container.
+database:
+  host: postgres
+  port: 5432
+  user: secure_user # POSTGRES_USER in deploy/.env
+  password: CHANGE_ME # POSTGRES_PASSWORD in deploy/.env
+  database: secure_cloud # POSTGRES_DB in deploy/.env
+  ssl: false # traffic stays on the compose network
+  secretShare:
+    - { host: postgres, port: 5432, user: secure_user, password: CHANGE_ME, database: secret_share1 }
+    - { host: postgres, port: 5432, user: secure_user, password: CHANGE_ME, database: secret_share2 }
+    - { host: postgres, port: 5432, user: secure_user, password: CHANGE_ME, database: secret_share3 }
+
+trustedAuthority:
+  url: ta:2999 # compose service name
+
+blockchain:
+  enabled: true
+  jsonRpcUrl: CHANGE_ME # same value as blockchain.jsonRpcUrl in your current local.yaml
+  contractAddr: CHANGE_ME # same value as blockchain.contractAddr in your current local.yaml
+  walletKeyPath: wallet.key
+  abiPath: abi.json
+
+smtp:
+  enabled: true
+  host: smtp.gmail.com
+  user: CHANGE_ME
+  pass: CHANGE_ME # Gmail app password
+  from: CHANGE_ME
+
+admin:
+  emails:
+    - CHANGE_ME
+
+# Keep fido.rpId at its default (secure-cloud-storage.local). Keys bound under another rpId stop working.

@@ -1,4 +1,4 @@
-FROM node:alpine
+FROM node:22-alpine
 RUN apk update && apk add --no-cache tzdata
 ENV TZ=Asia/Taipei
 # && apk add --no-cache openssl=3.3.2-r1 && apk add --no-cache vim && apk add --no-cache tcpdump
@@ -10,6 +10,7 @@ RUN npm install --production --ignore-scripts && mv node_modules ../ \
 # RUN rm -r /usr/lib/node_modules_20/npm/node_modules/cross-spawn/
 # RUN rm -r /usr/local/n/versions/node/18.20.5/lib/node_modules/npm/node_modules/cross-spawn/
 COPY src ./src
+COPY scripts ./scripts
 # COPY config ./config
 COPY index.js .
 COPY CLI.js .
